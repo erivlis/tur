@@ -1,3 +1,9 @@
+## v0.17.0 (2026-12-01)
+
+### Feat
+
+- Default sleep dreaming to session notes and add session pruning
+
 ## v0.16.0 (2026-11-15)
 
 ### Feat
