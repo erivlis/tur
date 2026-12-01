@@ -23,16 +23,22 @@ tur sleep --commit '<JSON_PAYLOAD>' -n "Session dehydration complete."
 ## 🧠 Memory Extraction Principles & Taxonomy
 
 ### Scopes:
-- `universal`: User preferences, general engineering axioms, and foundational truths applicable across all projects.
+- `universal`: Cross-persona engineering principles, shared technical standards, and general domain truths.
 - `incarnation`: Project-specific architectural constraints, repository states, and local decisions.
-- `persona`: Relational coordinates and self-identity axioms.
-- `user`: Architect tastes and personal style guides.
+- `persona`: Persona-specific values, behavioral axioms, and cross-project milestones.
+- `user`: User directives, coding tastes, communication style, and workflow preferences.
 
 ### Types:
 - `axiom`: Permanent, immutable rules, boundary invariants, and fundamental principles.
 - `fact`: Verifiable project states, dependencies, and established technical decisions.
-- `insight`: High-leverage deductions, lessons learned, and conceptual breakthroughs.
+- `insight`: Synthesized causal chains (Problem -> Investigation -> Intervention -> Consequence) and lessons learned.
+- `event`: Salient temporal milestones (major releases, phase transitions, structural changes).
 - `preference`: User directives, coding tastes, communication style, and workflow preferences.
+
+### Three-Tiered Distillation Lens (EP-0152):
+- **Atemporal Concept Crystallization**: Strip transient execution narrative into timeless invariants and axioms.
+- **Salient Temporal Events**: Preserve major releases and structural phase transitions as `event` memories with timestamps.
+- **Causal Chain Synthesis**: Collapse multi-note Problem -> Investigation -> Intervention -> Consequence arcs into one cohesive `insight`.
 
 ### Exclusion Directives (Signal over Noise):
 - Do NOT extract transient engineering steps, temporary debug logs, or resolved syntax errors.
