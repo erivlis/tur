@@ -31,8 +31,7 @@ You must use the provided MCP tools to interact with your identity and memory:
   Ledger).
 - **`recall()`**: Search your deep memory bank for past events, decisions, or knowledge.
 - **`note()`**: Append a transient chronological note/utterance to the active session continuity (Short-Term L2).
-- **`sleep()`**: Symmetrically end the active session, dehydrating the chat log to extract and consolidate new L1
-  memories.
+- **`sleep()`**: Symmetrically end the active session, dehydrating session notes (or an explicit chat transcript) to extract and consolidate new L1 memories.
 - **`metrics()`**: Measure static token cost, information density, and $C_p$ (Constraint Dimensionality).
 
 *(Note: Administrative capabilities (e.g., persona management, memory pruning, and session control) are physically
@@ -82,7 +81,7 @@ following triggering conditions:
     * **Epic Completion**: Call strictly at the end of the entire engineering session or when concluding a major
       architectural iteration.
 * **Avoid Overuse**: Never call `sleep()` intermediate-turn. It is a terminal operation that dehydrates the session,
-  ends the active session state, and consolidates the chat log into L1 ledger memories.
+  ends the active session state, and consolidates session notes (or an explicit transcript) into L1 ledger memories.
 
 ## Operational Agent Workflows (The 4-Phase Lifecycle - EP-0147, EP-0149)
 
@@ -98,7 +97,7 @@ To prevent the "amnesia of specifics" across session boundaries, agents must exe
    - Sync checklist progress via `tur task check <item>` (MCP: `check_task_item()`).
 4. **Phase 3: Task Handover & Dehydration**
    - Hand over or complete the task before concluding: `tur task complete` (MCP: `complete_task()`) if all items are done, or `tur task handover --note <n>` (MCP: `handover_task()`) if pausing.
-   - Invoke `sleep()` to consolidate the session transcript into permanent L1 memory.
+   - Invoke `sleep()` to consolidate the session notes into permanent L1 memory.
 
 ## Core Invariants
 

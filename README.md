@@ -211,8 +211,8 @@ tur learn "The user prefers functional programming." --type preference
 # Recall: Keyword and semantic memory retrieval
 tur recall "functional"
 
-# Sleep: Dehydrate session and consolidate memories from chat log
-tur sleep path/to/chat.log
+# Sleep: Dehydrate active session notes and consolidate durable L1 memories
+tur sleep -n "Completed feature and verified test suite."
 ```
 
 #### Tier 2: Domain Subsystems & Swarm Coordination

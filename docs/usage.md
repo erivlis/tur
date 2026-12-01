@@ -89,7 +89,7 @@ actions across three distinct executables (EP-0004 / EP-0116):
 | Executable    | Purpose                       | Target Audience         | Key Commands                                                                                                                                                                                                       |
 |:--------------|:------------------------------|:------------------------|:-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | **`tur`**     | Agent Runtime & MCP Gateway   | AI Agent / Host Process | `wake`, `task (list/show/claim/check/handover/complete)`, `board (write/read/list/clear)`, `message (send/read/ack)`, `agent (list)`, `note (write/read)`, `learn`, `diff`, `recall`, `status`, `metrics`, `sleep` |
-| **`tur-adm`** | Sovereign Human Governance    | Human Architect         | `persona (init/list/view/get/set/export/import)`, `memory (list/view/approve/forget)`, `session (start/end/list/note)`, `message (inspect)`, `model`, `clean`                                                      |
+| **`tur-adm`** | Sovereign Human Governance    | Human Architect         | `persona (init/list/view/get/set/export/import)`, `memory (list/view/approve/forget)`, `session (start/end/list/note/prune)`, `message (inspect)`, `model`, `clean`                                               |
 | **`tur-mcp`** | Model Context Protocol Server | External Harnesses      | MCP Standard JSON-RPC Endpoint                                                                                                                                                                                     |
 
 ---
@@ -133,19 +133,22 @@ tur learn "Code must be perfectly symmetrical." ariel --type axiom
 
 ### 4. Sleep & Consolidate (`sleep`)
 
-**Dehydration:** Extracts insights, facts, and axioms from a raw chat log to update the long-term Memory Bank.
+**Dehydration:** Distills durable insights, facts, events, and axioms from active session notes (default), an explicit
+chat log (`--from-log`), or a structured JSON commit payload (`--commit`), recording `consolidated_from` provenance and
+enforcing idempotency (use `--force` to re-dream an already consolidated session).
 
 ```shell
-# With local Gemini API key:
-tur sleep path/to/chat.log
+# Default: distill from active session notes
+tur sleep -n "Completed milestone and verified tests."
 
-# Or in keyless/offline environments using Pure-Function Delegation:
+# Legacy fallback: distill from an external chat transcript
+tur sleep --from-log path/to/chat.log
+
+# Keyless/offline environments using Pure-Function Delegation:
 tur sleep --commit '<JSON_PAYLOAD>'
 
-# Multi-batch / multi-chunk ingestion:
+# Multi-batch / multi-chunk or file glob ingestion:
 tur sleep --commit '<CHUNK_1>' --commit '<CHUNK_2>'
-
-# File glob ingestion:
 tur sleep --commit 'chunks/*.json'
 ```
 
@@ -334,6 +337,21 @@ tur-adm session start my-session-123
 
 ```shell
 tur-adm session end my-session-123
+```
+
+#### Prune Consolidated Sessions
+
+Archive or delete historical consolidated sessions, unlink their SQLite databases, and optionally run `VACUUM` on remaining databases:
+
+```shell
+# Preview retention pruning (dry run)
+tur-adm session prune --keep 10 --dry-run
+
+# Archive consolidated sessions older than 30 days and compact remaining SQLite DBs
+tur-adm session prune --max-age-days 30 --vacuum
+
+# Permanently delete archived/pruned manifests and index entries (requires confirmation or --yes)
+tur-adm session prune --keep 10 --delete --yes
 ```
 
 ### 16. Append a Note (`note`)

@@ -15,7 +15,7 @@ status: active
 | **Status**  | Active          |
 | **Type**    | Informational   |
 | **Created** | 2026-02-19      |
-| **Updated** | 2026-11-14      |
+| **Updated** | 2026-12-01      |
 
 ## Abstract
 
@@ -31,7 +31,8 @@ Active TMS Contradiction Interruption (EP-0134), the Modular Scaffolding Protoco
 Simplicial Homology (EP-0139), Substrate Acceleration & Merkle Caching (EP-0140), Lamport Vector Clocks in IASP (EP-0141),
 Progressive Execution Observability & Streaming Telemetry (EP-0142), Sensitive Data Prevention & Sanitization (EP-0143),
 Zero-Dependency Dense Semantic Embeddings (EP-0144), Declarative Knowledge Graph Modeling & Visual Dashboard (EP-0145),
-Domain-Driven Memory Subsystem Architecture (EP-0146), and Agent Operational Workflows and Context Preservation Protocol (EP-0147).
+Domain-Driven Memory Subsystem Architecture (EP-0146), Agent Operational Workflows and Context Preservation Protocol (EP-0147),
+Two-Tier Hierarchical Command Grammar (EP-0149), and Sovereign Note-Based Dreaming & Session Lifecycle Pruning (EP-0152).
 
 ## Motivation
 
@@ -80,6 +81,7 @@ graph TD
         EP0141[EP-0141: Vector Clocks<br/>Causal Ordering in IASP]
         EP0147[EP-0147: Operational Workflows<br/>Task & Preservation Protocol]
         EP0149[EP-0149: Two-Tier Grammar<br/>Subsystem Taxonomy & JSON]
+        EP0152[EP-0152: Note-Based Dreaming<br/>Provenance & Session Pruning]
     end
 
     subgraph L4 ["Layer 4: Cognitive & Deductive Capabilities"]
@@ -114,6 +116,8 @@ graph TD
     EP0130 --> EP0147
     EP0141 --> EP0147
     EP0147 --> EP0149
+    EP0130 --> EP0152
+    EP0149 --> EP0152
     EP0125 --> EP0119
     EP0123 --> EP0122
     EP0119 --> EP0131
@@ -323,9 +327,10 @@ The maturation of the 100-series proposals produces eight emergent architectural
     * **Canonical Text Tokenization, Identifier Validation, and Precompiled Regex Substrate (EP-0148) [Status: Implemented]:**
       Establishing `tur.text` as a zero-dependency foundational substrate for tokenization, identifier validation, and
       precompiled regex operations, eliminating HippoRAG retrieval seed drift and inner-loop lock contention.
-    * **Sovereign Note-Based Dreaming, Consolidation Provenance, and Session Lifecycle Pruning (EP-0152) [Status: Draft]:**
-      Establishes sovereign note-based dreaming directly from Tur session state, cryptographic memory-to-note consolidation
-      provenance, and bounded session lifecycle retention policies.
+    * **Sovereign Note-Based Dreaming, Consolidation Provenance, and Session Lifecycle Pruning (EP-0152) [Status: Implemented]:**
+      Establishes sovereign note-based dreaming directly from Tur session state, memory-to-session consolidation
+      provenance (`consolidated_from`), double-dream idempotency guards, bounded horizon archive rotation (`N=20`),
+      and `tur-adm session prune`.
 
 * **Deferred / Rejected Tracks**
     * **Multi-Agent Swarms Synchronization (EP-0107) [Status: Deferred]:** Early swarm concurrency draft; superseded and
@@ -363,6 +368,8 @@ Roadmap document implemented across `docs/proposals/` and core CLI/MCP implement
 
 ## Change Log
 
+* **2026-12-01:**
+    * Marked **EP-0152 (Sovereign Note-Based Dreaming, Consolidation Provenance, and Session Lifecycle Pruning)** as **Implemented** with sovereign note dreaming default, `consolidated_from` provenance, idempotency guards, bounded archive rotation (`N=20`), and `tur-adm session prune`.
 * **2026-11-14:**
     * Marked **EP-0137 (Contract-Driven Cognitive Skills and the Pluggable Forge Architecture)** as **Implemented** following delivery of typed Pydantic contracts (`src/tur/contracts/`), `tur-adm contract` CLI, and cognitive skills (`dreaming`, `persona-forge`, `tur`).
 * **2026-09-14:**

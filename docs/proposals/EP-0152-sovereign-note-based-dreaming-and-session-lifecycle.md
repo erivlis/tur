@@ -1,8 +1,8 @@
 ---
 title: "EP-0152: Sovereign Note-Based Dreaming, Consolidation Provenance, and Session Lifecycle Pruning"
-description: "Establishes sovereign note-based dreaming directly from Tur session state, cryptographic memory-to-note consolidation provenance, and bounded session lifecycle retention policies."
+description: "Establishes note-based dreaming directly from Tur session state, memory-to-session consolidation provenance, and bounded session lifecycle retention policies."
 icon: lucide/moon
-status: draft
+status: implemented
 ---
 
 # EP-0152: Sovereign Note-Based Dreaming, Consolidation Provenance, and Session Lifecycle Pruning
@@ -14,9 +14,10 @@ status: draft
 | **Author**     | Eran Rivlis, Ariel                                                                                                                                 |
 | **Sponsor**    | Council of Giants                                                                                                                                  |
 | **Delegate**   | Shannon (Information Density & Parsimony), Bacon (Empirical Provenance & Auditability), Maharal (Boundary Containment), Russell (Logical Invariance) |
-| **Status**     | Draft                                                                                                                                              |
+| **Status**     | Implemented                                                                                                                                        |
 | **Type**       | Standards Track                                                                                                                                    |
 | **Created**    | 2026-09-18                                                                                                                                         |
+| **Updated**    | 2026-12-01                                                                                                                                         |
 | **Exploration**| [EXP-0011](https://github.com/erivlis/tur/tree/main/references/explorations/EXP-0011-sovereign-episodic-consolidation-and-causal-distillation)    |
 | **Affects**    | EP-0108, EP-0110, EP-0130, EP-0147, EP-0149                                                                                                        |
 
@@ -28,8 +29,8 @@ status: draft
 This proposal establishes **Sovereign Note-Based Dreaming** as Tur's primary, harness-agnostic mechanism for episodic
 memory consolidation. Historically, `tur sleep` required an external chat log (`[log_path]`) to extract durable L1
 memories. This introduced an architectural violation of the Tri-Partite decoupling principle: the Traveler's memory
-consolidation was made dependent on external Harness logging mechanics, while high-density chronological session notes
-(`tur note`) accumulated in sovereign SQLite state without automated memory distillation.
+consolidation was made dependent on external Harness logging mechanics, while concise chronological session notes
+(`tur note`) accumulated in Tur's own YAML and SQLite state without automated memory distillation.
 
 EP-0152 resolves this limitation and addresses the session lifecycle across three core pillars:
 
@@ -39,7 +40,8 @@ EP-0152 resolves this limitation and addresses the session lifecycle across thre
    directly from accumulated session notes without requiring external chat transcripts or manual `--commit` payloads.
 2. **Consolidation Provenance and Idempotency:** Prevents "double-dreaming" by introducing explicit consolidation
    metadata (`consolidated: bool`, `consolidated_at`, `derived_memory_ids`) to session schemas. Re-running dreaming on
-   an already consolidated session is rejected by default, ensuring mathematical idempotency.
+   an already consolidated session is rejected by default, enforcing guarded idempotency (with explicit `--force`
+   override that unions historical `derived_memory_ids`).
 3. **Bounded Session Retention and Lifecycle Pruning:** Addresses unbounded session growth by formalizing a bounded
    session retention ring buffer, automatic archive rotation, and administrative pruning verbs (`tur-adm session prune`)
    to maintain strict physical boundary containment.
@@ -65,8 +67,8 @@ This presents several structural failures:
 * **External Dependency:** An agent operating autonomously in a sandboxed subshell cannot easily discover or access the
   host harness's internal logging directory.
 
-In contrast, **session notes (`tur note`) are sovereign to Tur**. They are emitted directly into the session database,
-span all concurrent manifestations, and survive harness resets.
+In contrast, **session notes (`tur note`) are stored natively by Tur**. They are written directly into the session YAML
+and SQLite ledger, span all concurrent manifestations, and survive harness resets.
 
 ### 2. Information Density and Token Economics (Shannon)
 
@@ -78,7 +80,7 @@ In contrast, session notes are emitted strictly at milestone achievements and ar
 from session notes:
 * Reduces dreaming context token consumption by **over 95%**.
 * Eliminates prompt extraction noise and hallucinations induced by raw tool outputs.
-* Dramatically lowers API latency and cost during the sleep cycle.
+* Lowers API latency and token cost during the sleep cycle.
 
 ### 3. The Double-Dreaming and Re-Ingestion Hazard
 
@@ -102,12 +104,14 @@ As agents wake and sleep across hundreds of development workflows:
 
 ## Rationale (The Council Framework)
 
-* **Shannon (Information Parsimony):** High-density notes represent the pure distilled signal of the session. Dreaming
-  over notes maximizes information density ($H$) while minimizing thermodynamic token waste.
-* **Bacon (Empirical Provenance & Traceability):** Every L1 memory must possess an unbroken cryptographic lineage
-  tracing back to the exact chronological note and session that birthed it (`tur://session/<session_id>#note-<idx>`).
+* **Shannon (Information Parsimony):** Concise milestone notes represent the distilled signal of the session. Dreaming
+  over notes maximizes information density while minimizing redundant token waste.
+* **Bacon (Empirical Provenance & Traceability):** Every consolidated L1 memory records a traceable provenance link
+  back to the originating session (`tur://session/<session_id>` with `relation="consolidated_from"`), while the session
+  manifest records all generated `derived_memory_ids`.
 * **Russell (Logical Invariance & Idempotence):** The dreaming transformation $f(\text{Session}) \to \text{Memories}$
-  must be idempotent. A session in state `consolidated` cannot yield duplicate L1 memories on repeated evaluation.
+  must be guarded against duplicate execution. A session in state `consolidated` rejects repeated consolidation unless
+  explicitly overridden with `--force` / `force=True`.
 * **Maharal (Boundary Containment & Finite State):** Storage must not expand unboundedly. A formal retention horizon
   guarantees that historical ephemeral state is safely compacted and pruned without endangering consolidated long-term
   continuity.
@@ -148,9 +152,9 @@ The `tur sleep` CLI command and corresponding MCP tool are upgraded to make sess
 tur sleep -n "Final milestone note before sleep."
 
 # Explicit flags
-tur sleep --from-notes -n "..."              # Explicitly enforce note distillation
+tur sleep --from-notes -n "..."               # Explicitly enforce note distillation
 tur sleep --from-log path/to/transcript.jsonl # Legacy fallback to external harness log
-tur sleep --force -n "..."                  # Bypass already-consolidated guard
+tur sleep --force -n "..."                    # Bypass already-consolidated guard
 ```
 
 #### Note Dreaming Prompt Structure
@@ -167,21 +171,23 @@ Session Notes Timeline:
 - [2026-09-18 01:07:56] (agent-beta): Verified test suite and benchmark pass rate.
 - [2026-09-18 01:49:10] (antigravity): Published release v0.15.1 to PyPI.
 
-Memory Extraction Principles:
+Memory Extraction Principles & Scoping Rules:
 {DREAMING_EXTRACTION_PRINCIPLES}
 
-Your Output MUST be a raw JSON object matching the Dream schema.
+Your Output MUST be a raw JSON object matching this schema:
+<compact JSON Schema for Dream>
 ```
 
-If the active session contains zero notes, `tur sleep` will prompt for a descriptive final note (`-n`) and record it
-before executing distillation, ensuring no session is ever dehydrated without semantic context.
+If the active session contains zero meaningful notes (excluding auto-seeded `is_seed=True` start/continuity notes),
+`tur sleep` prompts for a descriptive final note (`-n`) in interactive terminals or exits with an error in headless
+environments, ensuring no session is dehydrated without semantic context.
 
 ---
 
 ### 1.1 Distillation Epistemology: Atemporal Concepts, Salient Events, and Causal Chains
 
 Episodic notes are fundamentally chronological and transient. The dreaming transformation $f(\text{Notes}) \to \text{Memories}$
-must not perform a mindless 1:1 translation of notes into facts. Instead, the extraction engine operates under a
+must not perform a mechanical 1:1 translation of notes into facts. Instead, the extraction engine operates under a
 three-tiered epistemological lens:
 
 ```mermaid
@@ -205,7 +211,7 @@ flowchart TD
 * Timestamps and transient execution details are stripped from universal insights, preserving only the underlying law.
 
 #### 2. Salient Temporal Events as First-Class Memories
-* While incidental notes are atemporalized, **epochal phase transitions, major architectural releases, and external
+* While incidental notes are atemporalized, **major architectural releases, phase transitions, and external
   milestones** are explicitly preserved as L1 `event` memories.
 * These memories retain temporal coordinates because their value is historical and chronological (anchoring the
   provenance of when a fundamental change occurred in the terrain).
@@ -219,7 +225,7 @@ flowchart TD
 * Instead, it synthesizes the entire chain into a single, cohesive **Cause-and-Effect Insight**, establishing the
   causal mechanism:
   > *"Because raw chat transcripts contain >95% tool execution noise and leak harness-specific mechanics (Cause),
-  > switching the sleep pipeline to consume sovereign session notes reduced token overhead by 98% and made memory
+  > switching the sleep pipeline to consume session notes reduced token overhead by 98% and made memory
   > consolidation completely harness-agnostic (Effect)."*
 * In the downstream L2 cognitive graph, these synthesize typed causal edges (`precedes`, `depends_on`, `refutes`).
 
@@ -228,20 +234,25 @@ flowchart TD
 
 ### 2. Consolidation State and Idempotency Guard
 
-To eliminate double-dreaming and establish cryptographic auditability:
+To eliminate double-dreaming and establish traceable auditability:
 
-#### 2.1 Schema Extensions (`SessionNotes` & `SessionEntry`)
+#### 2.1 Schema Extensions (`Note`, `SessionNotes` & `SessionEntry`)
 
-[`src/tur/models.py`](file:///C:/dev/erivlis/tur/src/tur/models.py) is extended with formal consolidation metadata:
+`src/tur/models.py` is extended with formal consolidation metadata and seed-note tagging:
 
 ```python
+class Note(BaseModel):
+    timestamp: datetime = Field(default_factory=datetime.now)
+    content: str
+    is_seed: bool = False
+
 class SessionConsolidationInfo(BaseModel):
     """Tracks memory distillation status and provenance for a session."""
     consolidated: bool = False
     consolidated_at: datetime | None = None
     derived_memory_ids: list[str] = Field(default_factory=list)
     consolidation_model: str | None = None
-    note_count_at_consolidation: int = 0
+    note_count_at_consolidation: int = Field(default=0, ge=0)
 
 class SessionNotes(BaseModel):
     session_id: str
@@ -253,19 +264,19 @@ class SessionNotes(BaseModel):
 #### 2.2 Execution Guard
 
 When `tur sleep` begins:
-1. It inspects `session_notes.consolidation.consolidated`.
-2. If `True` and `--force` is not set, execution halts immediately with:
+1. It validates `session_id` and inspects `session_notes.consolidation.consolidated`.
+2. If `True` and `--force` / `force=True` is not set, execution halts immediately with:
    ```
    SessionAlreadyConsolidatedError: Session '20260918_004355_d8ca9e13' was already consolidated
-   at 2026-09-18 01:49:10 (created 3 L1 memories). Pass --force to re-dream.
+   at 2026-09-18 01:49:10 (3 derived memories). Re-run with --force / force=True to re-dream.
    ```
 3. Upon successful memory extraction:
    * Each generated `Memory` record sets its `source_session` and appends a provenance link:
      ```python
      MemoryLink(uri=f"tur://session/{session_id}", relation="consolidated_from")
      ```
-   * `session_notes.consolidation` is marked `consolidated = True`, recording `consolidated_at = now()` and the list of
-     generated memory Merkle hashes in `derived_memory_ids`.
+   * `session_notes.consolidation` is marked `consolidated = True`, recording `consolidated_at = now()` and unioning
+     the generated memory IDs into `derived_memory_ids` (preserving prior IDs across `--force` re-dreams).
 
 ---
 
@@ -282,21 +293,30 @@ To enforce finite boundary containment across months of development, Tur establi
 #### 3.1 Bounded Active Horizon (The Ring Buffer)
 
 * By default, Tur maintains a **Bounded Horizon of $N = 20$ sessions** in the primary sessions directory.
-* During `tur sleep`, if the total count of consolidated sessions exceeds $N$:
-  1. Older consolidated session files are moved to `.tur/personas/<persona_id>/sessions/archive/`.
-  2. The corresponding SQLite database (`.tur/sessions/<session_id>/session.db`) is unlinked, freeing physical disk
-     space while preserving the lightweight YAML timeline in the archive.
+* During `tur sleep` (strictly *after* `end_session_logic` marks the session ended), if the total count of consolidated
+  sessions exceeds $N$:
+  1. Older consolidated session YAML manifests are moved to `.tur/personas/<persona_id>/sessions/archive/`.
+  2. The corresponding SQLite database (`.tur/sessions/<session_id>/session.db`) is unlinked (removing WAL/SHM sidecars
+     only after the main database file is successfully unlinked), freeing physical disk space while preserving the
+     lightweight YAML timeline in the archive.
 
 #### 3.2 Administrative Pruning (`tur-adm session prune`)
 
-Physical deletion of historical session data is isolated strictly in the human administrative binary (`tur-adm`):
+Physical archiving, compaction, and deletion of historical session data are isolated strictly in the human
+administrative binary (`tur-adm`):
 
 ```shell
-# Retain only the last 10 sessions, archiving or removing older ones
+# Preview retention pruning without mutating state
+tur-adm session prune --keep 10 --dry-run
+
+# Retain only the last 10 consolidated sessions, archiving older ones
 tur-adm session prune --keep 10
 
-# Prune consolidated sessions older than 30 days and vacuum SQLite free pages
+# Prune consolidated sessions older than 30 days and vacuum remaining persona SQLite DBs
 tur-adm session prune --max-age-days 30 --vacuum
+
+# Permanently delete pruned manifests and index entries (prompts unless --yes is passed)
+tur-adm session prune --keep 10 --delete --yes
 ```
 
 ---
@@ -328,5 +348,8 @@ tur-adm session prune --max-age-days 30 --vacuum
 
 ## Change Log
 
+* **2026-12-01:** Implemented EP-0152 across `models.py`, `session.py`, `contracts/executor.py`, `memory/dreaming.py`,
+  `cli/agent.py`, `mcp_server.py`, and `cli/admin.py` (sovereign note-based dreaming default, `consolidated_from` provenance,
+  idempotency guard + `--force`, bounded archive rotation $N=20$, and `tur-adm session prune`).
 * **2026-09-18:** Initial draft authored by Eran Rivlis and Ariel proposing sovereign note-based dreaming, consolidation
   provenance, idempotency guards, and session retention pruning.
