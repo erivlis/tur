@@ -11,6 +11,7 @@ from typing import Any, Literal, cast
 
 import anyio
 import anyio.from_thread
+import anyio.to_thread
 from mcp.server.fastmcp import Context, FastMCP
 
 from tur import __version__
@@ -18,11 +19,12 @@ from tur.compiler import compile_persona
 from tur.locking import LockTimeoutError, lock_contention_guard
 from tur.memory import MemoryManager, perform_sleep_dreaming
 from tur.metrics import CognitiveMetrics, compute_persona_metrics
-from tur.models import Memory, MemoryScope, MemoryType
+from tur.models import HarnessDelegationError, Memory, MemoryScope, MemoryType, SessionAlreadyConsolidatedError
 from tur.persona import get_active_persona_id, get_persona_path
 from tur.session import (
     ack_messages_logic,
     end_session_logic,
+    ensure_session_not_consolidated,
     get_active_session_id,
     get_persona_status_summary,
     hydrate_session_state,
@@ -33,6 +35,7 @@ from tur.session import (
     read_board_logic,
     read_messages_logic,
     read_notes_logic,
+    rotate_session_archive,
     start_session_logic,
     tired_logic,
     write_board_logic,
@@ -420,15 +423,18 @@ def note(content: str) -> str:
 
 @mcp.tool()
 async def sleep(
-    note: str,
-    log_content: str,
+    note: str = '',
+    log_content: str | None = None,
     session_id: str | None = None,
-    model: str = 'gemini-3.7-flash',
+    model: str = 'gemini-3.1-pro-preview',
+    force: bool = False,
+    commit_payload: str | None = None,
     ctx: Context | None = None,
 ) -> str:
     """
-    Dehydrate a session by parsing the active session's chat log to extract memories.
-    This is a terminal operation that closes the active session.
+    Dehydrate a session by distilling session notes (default), an explicit chat log, or a
+    structured JSON commit payload into L1 memories.
+    This is a terminal operation that closes the active session upon successful consolidation.
 
     Trigger Conditions:
       - Epic Completion: Call strictly at the end of the entire engineering session or when concluding a major
@@ -436,58 +442,90 @@ async def sleep(
 
     Avoid Overuse:
       - Never call sleep() intermediate-turn. It ends the active session state, closes it on disk, and consolidates the
-        chat log into L1 ledger memories.
+        session notes or transcript into L1 ledger memories.
 
     Args:
-        note(str): The final utterance/note to append to the session before sleeping. Required.
-        log_content(str): The full text/markdown chat transcript of the current session.
-        session_id(str): The optional ID of the session these memories belong to.
+        note(str): Optional final utterance/note to append to the session before sleeping.
+        log_content(str | None): Optional legacy chat transcript. When omitted, distills session notes.
+        session_id(str | None): Optional ID of the session these memories belong to.
         model(str): The model to use for dreaming (default is 'gemini-3.1-pro-preview').
+        force(bool): Bypass the already-consolidated idempotency guard and re-dream the session.
+        commit_payload(str | None): Optional structured JSON payload to commit directly without inference.
     """
     global _active_session_id
-    resolved_session_id = session_id or _active_session_id
+    resolved_session_id = session_id or _active_session_id or get_active_session_id()
+
+    try:
+        active_id = get_active_persona_id()
+        persona_dir = get_persona_path(active_id)
+        if resolved_session_id:
+            ensure_session_not_consolidated(persona_dir, resolved_session_id, force=force)
+    except LockTimeoutError as e:
+        return format_contention_error(e)
+    except SessionAlreadyConsolidatedError as e:
+        return f'Error during dreaming: {e}'
+    except Exception as e:
+        return f'Error during dreaming: {e}'
 
     if ctx is not None:
         with contextlib.suppress(Exception):
-            await ctx.info(f"Appending final session note: '{note[:40]}...'")
+            note_preview = f"'{note[:40]}...'" if note.strip() else '(existing session notes)'
+            await ctx.info(f'Appending final session note: {note_preview}')
             await ctx.report_progress(progress=1, total=3)
 
-    # Append mandatory final note and auto-end session on sleep
-    if resolved_session_id:
+    if resolved_session_id and note.strip():
         try:
-            note_logic(note, session_id=resolved_session_id)
+            note_logic(note.strip(), session_id=resolved_session_id)
         except LockTimeoutError as e:
             return format_contention_error(e)
         except Exception as e:
             return f'Error appending final note: {e}'
+
+    if ctx is not None:
+        with contextlib.suppress(Exception):
+            await ctx.info('Dehydrating session notes & extracting insights (Dreaming)...')
+            await ctx.report_progress(progress=2, total=3)
+
+    use_notes = log_content is None or not log_content.strip()
+    try:
+        dream_call = functools.partial(
+            perform_sleep_dreaming,
+            log_content=log_content,
+            active_id=active_id,
+            session_id=resolved_session_id,
+            model=model,
+            ctx=ctx,
+            commit_payload=commit_payload,
+            from_notes=use_notes,
+            force=force,
+            auto_rotate=False,
+        )
+        count = await anyio.to_thread.run_sync(dream_call)
+    except HarnessDelegationError as e:
+        return e.prompt
+    except LockTimeoutError as e:
+        return format_contention_error(f'State lock currently held during dreaming consolidation: {e}')
+    except Exception as e:
+        return f'Error during dreaming: {e}'
+
+    if resolved_session_id:
         try:
             end_session_logic(resolved_session_id)
         except LockTimeoutError as e:
             return format_contention_error(e)
         except Exception as e:
             return f'Error ending session: {e}'
+        with contextlib.suppress(Exception):
+            rotate_session_archive(persona_dir)
+        if _active_session_id == resolved_session_id:
+            _active_session_id = None
 
     if ctx is not None:
         with contextlib.suppress(Exception):
-            await ctx.info('Dehydrating session transcript & extracting insights (Dreaming)...')
-            await ctx.report_progress(progress=2, total=3)
+            await ctx.report_progress(progress=3, total=3)
+            await ctx.info(f'Consolidated {count} memories. Persona is now sleeping.')
 
-    try:
-        active_id = get_active_persona_id()
-        count = perform_sleep_dreaming(
-            log_content=log_content, active_id=active_id, session_id=resolved_session_id, model=model, ctx=ctx
-        )
-        if ctx is not None:
-            with contextlib.suppress(Exception):
-                await ctx.report_progress(progress=3, total=3)
-                await ctx.info(f'Consolidated {count} memories. Persona is now sleeping.')
-    except LockTimeoutError as e:
-        return format_contention_error(f'State lock currently held during dreaming consolidation: {e}')
-    except Exception as e:
-        return f'Error during dreaming: {e}'
-    else:
-        _active_session_id = None
-        return f'Dreams consolidated. {count} new memories formed and persona is now sleeping.'
+    return f'Dreams consolidated. {count} new memories formed and persona is now sleeping.'
 
 
 @mcp.tool()

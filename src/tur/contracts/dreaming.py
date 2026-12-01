@@ -52,7 +52,7 @@ class RefutationLink(BaseModel):
 
 
 class CoreMemoryStaging(BaseModel):
-    """A high-leverage memory candidate staged for constitutional elevation."""
+    """A durable memory candidate staged for human constitutional approval."""
 
     content: str = Field(..., description="Candidate core principle or existential alignment.")
     principle: str | None = Field(None, description="Related Council principle name if applicable.")

@@ -4,10 +4,10 @@ When running cognitive commands (`tur introspect`, `tur sleep`) in keyless, sand
 
 ## 1. The Delegation Flow
 
-1. **Trigger**: An agent executes `tur sleep <log> -n "..."` or `tur introspect` in an environment without a direct LLM API key.
+1. **Trigger**: An agent executes `tur sleep -n "..."` (note-based default), `tur sleep --from-log <log> -n "..."`, or `tur introspect` in an environment without a direct LLM API key.
 2. **Output**: Tur prints a `# TUR DELEGATION: {Title}` prompt containing:
    - Task instructions and domain principles
-   - Input data (chat logs or L1 memories)
+   - Input data (chronological session notes timeline, chat log, or L1 memories)
    - Target JSON schema
    - Execution & commit contract
 3. **Synthesis**: The external Harness evaluates the prompt locally using its own LLM context.
@@ -17,7 +17,7 @@ When running cognitive commands (`tur introspect`, `tur sleep`) in keyless, sand
 
 ## 2. Subagent Execution (Recommended)
 
-When processing large inputs (such as complete conversation transcripts during `tur sleep`), delegate the extraction to an isolated subagent (e.g., using `invoke_subagent` or a worker agent):
+When processing large inputs (such as long session timelines or legacy conversation transcripts during `tur sleep`), delegate the extraction to an isolated subagent (e.g., using `invoke_subagent` or a worker agent):
 
 - **Why**: Keeps the main conversation context clean, unpolluted, and prevents reasoning degradation.
 - **Protocol**: Spawn a subagent with the exact `# TUR DELEGATION` prompt and pass the resulting JSON back to the parent agent to commit.

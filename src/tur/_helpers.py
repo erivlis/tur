@@ -19,10 +19,26 @@ def yaml_safe_load(stream: Any) -> Any:
 
 def run_async(coro: Any) -> Any:
     """
-    Runs a coroutine synchronously. Supports running from worker threads
-    when an event loop is already active in the main thread.
+    Runs a coroutine synchronously. Bridges back to the host event loop via
+    anyio.from_thread when called from an AnyIO worker thread, or runs with asyncio.run.
     """
     import asyncio
+
+    in_anyio_worker = False
+    try:
+        import anyio._core._eventloop as anyio_eventloop
+        import anyio.from_thread as anyio_from_thread
+
+        in_anyio_worker = getattr(anyio_eventloop.threadlocals, 'current_async_backend', None) is not None
+    except Exception:
+        anyio_from_thread = None
+
+    if in_anyio_worker and anyio_from_thread is not None:
+
+        async def _run() -> Any:
+            return await coro
+
+        return anyio_from_thread.run(_run)
 
     try:
         loop = asyncio.get_running_loop()
@@ -30,12 +46,9 @@ def run_async(coro: Any) -> Any:
         loop = None
 
     if loop is not None and loop.is_running():
-        # Running inside an active event loop from a worker thread
         future = asyncio.run_coroutine_threadsafe(coro, loop)
         return future.result()
-    else:
-        # No loop running, run it synchronously
-        return asyncio.run(coro)
+    return asyncio.run(coro)
 
 
 async def _mcp_sample(ctx: Any, prompt: str, system_prompt: str | None = None) -> str:

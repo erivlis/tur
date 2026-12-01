@@ -80,7 +80,7 @@ def main_callback(
 
 persona_app = typer.Typer(help='Manage persona configurations and identities.')
 memory_app = typer.Typer(help='Query, inspect, and manage memories in the ledger.')
-session_app = typer.Typer(help='Start, end, and inspect session state and notes.')
+session_app = typer.Typer(help='Start, end, inspect, and prune session state and notes.')
 message_app = typer.Typer(help='Inspect inter-agent messages and Lamport Vector Clocks.')
 model_app = typer.Typer(help='Manage ONNX embedding models and tokenizers.')
 contract_app = typer.Typer(help='Inspect and validate cognitive skill contracts.')
@@ -928,13 +928,17 @@ def session_list(
         table = Table(title=f'Session Index ({active_id})', box=box.SIMPLE)
         table.add_column('Session ID', style='cyan bold')
         table.add_column('Status', style='magenta')
+        table.add_column('Consolidated')
         table.add_column('Created At')
         table.add_column('Updated At')
 
         for s in index.sessions:
+            cons = s.consolidation
+            cons_str = f'[green]yes ({len(cons.derived_memory_ids)})[/green]' if cons.consolidated else '[dim]no[/dim]'
             table.add_row(
                 s.id,
                 get_session_status_style(s.status),
+                cons_str,
                 s.created_at.strftime('%Y-%m-%d %H:%M:%S'),
                 s.updated_at.strftime('%Y-%m-%d %H:%M:%S'),
             )
@@ -993,7 +997,7 @@ def session_note(
             console.print('[red]Error: No active session found. Please specify --session-id.[/red]')
             return
 
-        notes_yaml_path = session.get_session_file(persona_dir, resolved_session_id)
+        notes_yaml_path = session._resolve_session_notes_file(persona_dir, resolved_session_id)
         if not notes_yaml_path.exists():
             console.print(f"[red]Error: No notes file found for session '{resolved_session_id}'[/red]")
             return
@@ -1006,7 +1010,7 @@ def session_note(
             console.print(f'[red]Error: Invalid note index. The session has {len(session_notes.notes)} notes.[/red]')
             return
 
-        note_item = sorted(session_notes.notes, key=lambda n: n.timestamp)[note_index - 1]
+        note_item = sorted(session_notes.notes, key=lambda n: session._to_naive_timestamp(n.timestamp))[note_index - 1]
 
         table = Table(box=box.SIMPLE, show_header=False)
         table.add_column('Key', style=STYLE_BOLD_CYAN)
@@ -1026,6 +1030,52 @@ def session_note(
     except Exception as e:
         console.print(f'[red]Error viewing session note: {e}[/red]')
         raise typer.Exit(code=1)
+
+
+@session_app.command('prune')
+@require_human
+def session_prune(
+    identifier: str | None = typer.Argument(None, help=HELP_ADMIN_PERSONA_ARG),
+    keep: int | None = typer.Option(
+        None, '--keep', min=0, help='Retain the most recent N consolidated sessions in primary storage.'
+    ),
+    max_age_days: int | None = typer.Option(
+        None, '--max-age-days', min=0, help='Prune consolidated sessions older than N days.'
+    ),
+    vacuum: bool = typer.Option(False, '--vacuum', help='Run SQLite VACUUM on remaining session databases.'),
+    delete: bool = typer.Option(
+        False, '--delete', help='Permanently delete pruned session YAML manifests and index entries.'
+    ),
+    dry_run: bool = typer.Option(False, '--dry-run', help='Preview prune actions without modifying state.'),
+    yes: bool = typer.Option(False, '--yes', '-y', help='Skip interactive confirmation for --delete.'),
+) -> None:
+    """Archive or delete historical consolidated sessions and compact session SQLite databases."""
+    if delete and not dry_run and not yes:
+        confirmed = typer.confirm(
+            'Permanently delete pruned session YAML manifests and index entries?',
+            default=False,
+        )
+        if not confirmed:
+            console.print('[yellow]Session prune aborted.[/yellow]')
+            raise typer.Exit(code=1)
+
+    try:
+        summary = session.prune_sessions_logic(
+            identifier=identifier,
+            keep=keep,
+            max_age_days=max_age_days,
+            vacuum=vacuum,
+            delete=delete,
+            dry_run=dry_run,
+        )
+        prefix = '[DRY RUN] ' if dry_run else ''
+        console.print(
+            f"[bold cyan]{prefix}Session prune complete:[/bold cyan] "
+            f"archived={len(summary['archived'])}, deleted={len(summary['deleted'])}, "
+            f"dbs_unlinked={len(summary['dbs_unlinked'])}, dbs_vacuumed={len(summary['dbs_vacuumed'])}"
+        )
+    except Exception as e:
+        handle_cli_error(e, 'Error pruning sessions')
 
 
 # -----------------------------------------------------------------------------

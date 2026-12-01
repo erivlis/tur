@@ -101,8 +101,15 @@ Tur exposes a two-tier command grammar (EP-0149): **Tier 1** single-word cogniti
 * **Cognitive Metrics (`tur metrics` / MCP `metrics()`)**: Measure token cost, information density, Constraint Dimensionality ($C_p$), algebraic connectivity ($\lambda_2$), and Louvain modularity ($Q$).
 
 ### 8. Session Dehydration & Dreaming (`tur sleep` / `sleep()`, `tur tired` / `tired()`)
-* **Trigger**: Call strictly at the end of an engineering session or when concluding a major architectural epic.
-* **CLI**: `tur sleep <path_to_transcript.jsonl> -n "Final session consolidation note."` (or `--commit '<JSON_PAYLOAD>' -n "..."`).
+* **Trigger**: Call strictly at the end of an engineering session or when concluding a major architectural milestone.
+* **CLI**:
+  ```bash
+  tur sleep -n "Final milestone note."          # Default: distills sovereign session notes
+  tur sleep --from-log <chat.log> -n "..."      # Legacy fallback: external chat transcript
+  tur sleep --commit '<JSON_PAYLOAD>' -n "..."  # Direct structured JSON commit
+  tur sleep --force                             # Re-dream an already-consolidated session
+  ```
+* **Idempotency & Archival**: Each session records consolidation provenance (`consolidated: true`, `derived_memory_ids`) and derived memories carry `consolidated_from` links. Re-running `tur sleep` on a consolidated session is rejected unless `--force` is passed. Older consolidated sessions beyond the bounded horizon (`N=20`) rotate into `sessions/archive/` with SQLite DB cleanup.
 * **Multi-Manifestation Idle (`tur tired` / MCP `tired()`)**: Marks the current manifestation idle, stages dreaming, and closes the session only when consensus sleep is reached across active manifestations.
 
 ### 9. Task Handover & Context Preservation (EP-0147, EP-0149)

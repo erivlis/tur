@@ -10,7 +10,7 @@ from tur.memory.diff import (
     format_diff_summary,
     format_diff_terminal,
 )
-from tur.memory.dreaming import perform_sleep_dreaming, stage_sleep_dreaming
+from tur.memory.dreaming import build_note_dreaming_prompt, perform_sleep_dreaming, stage_sleep_dreaming
 from tur.memory.embeddings import (
     DEFAULT_EMBEDDING_MODEL,
     MODEL_ALIASES,
@@ -69,6 +69,7 @@ __all__ = [
     'TMSConflictError',
     'VectorEngine',
     'batch_cosine_similarity',
+    'build_note_dreaming_prompt',
     'calculate_shannon_entropy',
     'compute_session_diff',
     'create_provenance_and_decay',

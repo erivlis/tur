@@ -18,6 +18,7 @@ from tur.contracts.registry import get_contract
 from tur.memory.storage import MemoryManager
 from tur.models import (
     Memory,
+    MemoryLink,
     MemoryScope,
     MemoryType,
     Persona,
@@ -133,6 +134,7 @@ def apply_dreaming_output(
     output: DreamingDeltaOutput,
     active_id: str,
     session_id: str | None = None,
+    derived_memory_ids: list[str] | None = None,
 ) -> dict[str, int]:
     """
     Commits memory records, supersessions, refutations, and staged core memories
@@ -141,8 +143,14 @@ def apply_dreaming_output(
     Returns:
         dict[str, int]: Summary counts of applied delta records.
     """
+    from tur.session import validate_session_id
+
+    if session_id:
+        validate_session_id(session_id)
+
     persona_dir = get_persona_path(active_id)
     manager = MemoryManager(base_dir=persona_dir)
+    session_links = [MemoryLink(uri=f"tur://session/{session_id}", relation="consolidated_from")] if session_id else []
 
     added_count = 0
     for rec in output.added_memories:
@@ -153,10 +161,13 @@ def apply_dreaming_output(
             scope=m_scope,
             content=rec.content,
             confidence=rec.confidence,
-            tags=[*rec.tags, "dreaming"],
+            tags=list(dict.fromkeys([*rec.tags, "dreaming"])),
+            links=list(session_links),
             source_session=session_id,
         )
         manager.save(mem)
+        if derived_memory_ids is not None:
+            derived_memory_ids.append(mem.id)
         added_count += 1
 
     superseded_count = 0
@@ -177,11 +188,15 @@ def apply_dreaming_output(
         mem = Memory(
             type=MemoryType.CORE,
             scope=scope,
+            status="pending_approval",
             content=stage.content,
-            tags=["staged_core", stage.type] + ([stage.principle] if stage.principle else []),
+            tags=list(dict.fromkeys(["staged_core", stage.type, *([stage.principle] if stage.principle else [])])),
+            links=list(session_links),
             source_session=session_id,
         )
         manager.save(mem)
+        if derived_memory_ids is not None:
+            derived_memory_ids.append(mem.id)
         staged_core_count += 1
 
     return {

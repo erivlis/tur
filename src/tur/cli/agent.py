@@ -1,6 +1,7 @@
 import contextlib
 import json
 import os
+import sys
 from datetime import datetime
 from pathlib import Path
 from uuid import UUID, uuid4
@@ -41,6 +42,7 @@ from tur.models import (
     MemoryLink,
     MemoryScope,
     MemoryType,
+    SessionAlreadyConsolidatedError,
 )
 from tur.session import update_system_state
 
@@ -218,6 +220,8 @@ def learn(
             if isinstance(p, dict):
                 if 'memories' in p and isinstance(p['memories'], list):
                     extracted_memories.extend(p['memories'])
+                elif 'added_memories' in p and isinstance(p['added_memories'], list):
+                    extracted_memories.extend(p['added_memories'])
                 elif 'type' in p and 'content' in p:
                     extracted_memories.append(p)
 
@@ -493,77 +497,173 @@ def telemetry(
     return metrics(identifier=identifier, json_output=json_output)
 
 
+def _disambiguate_sleep_args(
+    log_path: str | None,
+    identifier: str | None,
+    from_log: str | None,
+) -> tuple[str | None, str | None]:
+    """Disambiguates a single positional argument as a persona identifier when it is not a log file path."""
+    if log_path and identifier is None and from_log is None:
+        looks_like_path = (
+            Path(log_path).exists()
+            or '/' in log_path
+            or '\\' in log_path
+            or log_path.lower().endswith(('.log', '.txt', '.md', '.json', '.jsonl'))
+        )
+        if not looks_like_path:
+            with contextlib.suppress(Exception):
+                persona.get_active_persona_id(log_path)
+                return None, log_path
+    return from_log or log_path, identifier
+
+
+def _ensure_sleep_note_if_needed(
+    persona_dir: Path,
+    resolved_session_id: str | None,
+    note: str | None,
+) -> str | None:
+    if not resolved_session_id:
+        console.print(
+            "[red]Error: No active session found. Run 'tur wake', pass '--session-id', "
+            "or provide '--from-log'.[/red]"
+        )
+        raise typer.Exit(code=1)
+    if note is not None and note.strip():
+        return note.strip()
+    existing_notes = session.read_notes_logic(resolved_session_id, limit=500, persona_dir=persona_dir)
+    meaningful = [n for n in existing_notes if dreaming._is_meaningful_note(n)]
+    if meaningful:
+        return None
+    if sys.stdin.isatty() and sys.stdout.isatty():
+        entered = typer.prompt('Session has no notes. Enter a final descriptive note before sleeping').strip()
+        if entered:
+            return entered
+    console.print(
+        f"[red]Error: Session '{resolved_session_id}' has no notes. "
+        'Provide a descriptive note via -n / --note before sleeping.[/red]'
+    )
+    raise typer.Exit(code=1)
+
+
+def _auto_end_sleep_session(resolved_session_id: str | None, identifier: str | None) -> None:
+    if resolved_session_id:
+        with contextlib.suppress(FileNotFoundError):
+            res_end = session.end_session_logic(resolved_session_id, identifier=identifier)
+            console.print(f'[dim]Auto-ended session: {res_end}[/dim]')
+
+
 @app.command()
 @cli_guard('Error during sleep')
 def sleep(
-    log_path: str | None = typer.Argument(None, help='Path to the chat log file to be parsed.'),
+    log_path: str | None = typer.Argument(None, help='Optional legacy path to the chat log file to be parsed.'),
     identifier: str | None = typer.Argument(None, help=HELP_PERSONA_ARG),
-    session_id: str = typer.Option(None, help='The name/ID of the session these memories belong to'),
-    model: str = typer.Option('gemini-3.1-pro-preview', help='The model to use for dreaming (insight extraction)'),
-    note: str = typer.Option(..., '-n', '--note', help='Final note/utterance to append before sleeping.'),
+    session_id: str | None = typer.Option(
+        None, '--session-id', help='The name/ID of the session these memories belong to.'
+    ),
+    model: str = typer.Option('gemini-3.1-pro-preview', help='The model to use for dreaming (insight extraction).'),
+    note: str | None = typer.Option(None, '-n', '--note', help='Final note/utterance to append before sleeping.'),
     commit: list[str] | None = typer.Option(
         None, '--commit', help='Structured JSON payload(s), file path(s), or glob(s) to commit directly.'
     ),
+    from_notes: bool = typer.Option(
+        False, '--from-notes', help='Distill memories from session notes (default).'
+    ),
+    from_log: str | None = typer.Option(
+        None, '--from-log', help='Legacy fallback: distill memories from an external harness log file.'
+    ),
+    force: bool = typer.Option(
+        False, '--force', help='Bypass the already-consolidated guard and re-dream the session.'
+    ),
 ):
-    """Dehydrate a session by parsing a chat log to extract memories or commit structured JSON."""
-    if not commit and not log_path:
-        console.print('[red]Error: Must provide log_path or --commit payload.[/red]')
+    """Dehydrate a session from session notes (default), a chat log, or structured JSON."""
+    resolved_log_path, resolved_identifier = _disambiguate_sleep_args(log_path, identifier, from_log)
+    if from_notes and resolved_log_path:
+        console.print('[red]Error: Cannot combine --from-notes with --from-log or positional log_path.[/red]')
         raise typer.Exit(code=1)
 
-    active_id = persona.get_active_persona_id(identifier)
+    active_id = persona.get_active_persona_id(resolved_identifier)
+    persona_dir = persona.get_persona_path(active_id)
     resolved_session_id = session_id or session.get_active_session_id()
 
-    # Append final note
+    log_content: str | None = None
+    if resolved_log_path and not commit:
+        log_file = Path(resolved_log_path)
+        if not log_file.is_file():
+            console.print(f"[red]Error: Chat log file not found: '{resolved_log_path}'[/red]")
+            raise typer.Exit(code=1)
+        log_content = log_file.read_text(encoding='utf-8')
+
     if resolved_session_id:
-        session.note_logic(note, session_id=resolved_session_id, identifier=identifier)
+        try:
+            session.ensure_session_not_consolidated(persona_dir, resolved_session_id, force=force)
+        except SessionAlreadyConsolidatedError as e:
+            console.print(f'[red]SessionAlreadyConsolidatedError: {e}[/red]')
+            raise typer.Exit(code=1) from e
+
+    clean_note = note.strip() if note is not None else None
+    if not commit and not resolved_log_path:
+        clean_note = _ensure_sleep_note_if_needed(persona_dir, resolved_session_id, clean_note)
+
+    if resolved_session_id and clean_note:
+        session.note_logic(clean_note, session_id=resolved_session_id, identifier=resolved_identifier)
         console.print(f"[green]Final note appended to session '{resolved_session_id}'.[/green]")
 
-        # Auto-end session on sleep
-        res_end = session.end_session_logic(resolved_session_id, identifier=identifier)
-        console.print(f'[dim]Auto-ended session: {res_end}[/dim]')
-
-    if commit:
-        console.print(f"Committing dreams directly for '{active_id}'...")
-        try:
-            with console.status(
-                f"[bold cyan]Committing insights & consolidating memories for '{active_id}'...[/bold cyan]",
-                spinner='dots',
-            ):
+    try:
+        if commit:
+            console.print(f"Committing dreams directly for '{active_id}'...")
+            status_msg = f"[bold cyan]Committing insights & consolidating memories for '{active_id}'...[/bold cyan]"
+            with console.status(status_msg, spinner='dots'):
                 count = dreaming.perform_sleep_dreaming(
                     log_content='',
                     active_id=active_id,
                     session_id=resolved_session_id,
                     model=model,
                     commit_payload=commit,
+                    force=force,
+                    auto_rotate=False,
                 )
-            console.print(f'[bold green]Dreams consolidated. {count} new memories formed.[/bold green]')
-        except Exception as e:
-            handle_cli_error(e, 'Error during committing dreams')
-
-        console.print('[bold green]State saved. Persona is now sleeping.[/bold green]')
-        return
-
-    assert log_path is not None
-    console.print(f"Processing session log for '{active_id}' from {log_path}...")
-    try:
-        with console.status(
-            f'[bold cyan]Extracting insights & consolidating memories via {model}... (Dreaming)[/bold cyan]',
-            spinner='dots',
-        ):
-            count = dreaming.perform_sleep_dreaming(
-                log_content=Path(log_path).read_text(encoding='utf-8'),
-                active_id=active_id,
-                session_id=resolved_session_id,
-                model=model,
-            )
+        elif resolved_log_path:
+            console.print(f"Processing session log for '{active_id}' from {resolved_log_path}...")
+            status_msg = '[bold cyan]Extracting insights & consolidating session log... (Dreaming)[/bold cyan]'
+            with console.status(status_msg, spinner='dots'):
+                count = dreaming.perform_sleep_dreaming(
+                    log_content=log_content,
+                    active_id=active_id,
+                    session_id=resolved_session_id,
+                    model=model,
+                    from_notes=False,
+                    force=force,
+                    auto_rotate=False,
+                )
+        else:
+            console.print(f"Distilling session notes for '{active_id}' (session '{resolved_session_id}')...")
+            status_msg = '[bold cyan]Extracting insights & consolidating session notes... (Dreaming)[/bold cyan]'
+            with console.status(status_msg, spinner='dots'):
+                count = dreaming.perform_sleep_dreaming(
+                    log_content=None,
+                    active_id=active_id,
+                    session_id=resolved_session_id,
+                    model=model,
+                    from_notes=True,
+                    force=force,
+                    auto_rotate=False,
+                )
 
         console.print(f'[bold green]Dreams consolidated. {count} new memories formed.[/bold green]')
-
+        _auto_end_sleep_session(resolved_session_id, resolved_identifier)
+        if resolved_session_id:
+            session.rotate_session_archive(persona_dir)
     except HarnessDelegationError as e:
         console.print(e.prompt)
-        raise typer.Exit(code=0)
+        raise typer.Exit(code=0) from None
+    except SessionAlreadyConsolidatedError as e:
+        console.print(f'[red]SessionAlreadyConsolidatedError: {e}[/red]')
+        raise typer.Exit(code=1) from e
     except Exception as e:
+        if commit:
+            handle_cli_error(e, 'Error during committing dreams')
         console.print(f'[red]Error during dreaming: {e}[/red]')
+        return
 
     console.print('[bold green]State saved. Persona is now sleeping.[/bold green]')
 

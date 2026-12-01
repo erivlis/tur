@@ -120,6 +120,7 @@ class MemoryLink(BaseModel):
     A semantic link to another resource.
     URI Schemes:
     - tur://memory/<sha256_hash>      -> Links to another memory
+    - tur://session/<session_id>      -> Links to source session provenance
     - tur://principle/<name>          -> Links to a Council Principle
     - file://<path>                   -> Links to a local file
     - https://...                     -> Links to the web
@@ -325,6 +326,16 @@ class PersonaIndex(BaseModel):
     personas: list[PersonaIndexEntry] = Field(default_factory=list, description='A list of all available personas.')
 
 
+class SessionConsolidationInfo(BaseModel):
+    """Tracks memory distillation status and provenance for a session."""
+
+    consolidated: bool = False
+    consolidated_at: datetime | None = None
+    derived_memory_ids: list[str] = Field(default_factory=list)
+    consolidation_model: str | None = None
+    note_count_at_consolidation: int = Field(default=0, ge=0)
+
+
 class SessionEntry(BaseModel):
     """
     An entry for an isolated session in sessions.yaml.
@@ -334,7 +345,11 @@ class SessionEntry(BaseModel):
     parent_session_id: str | None = Field(default=None, description='Parent session ID in the lineage DAG.')
     created_at: datetime = Field(default_factory=datetime.now, description='When the session was started.')
     updated_at: datetime = Field(default_factory=datetime.now, description='When the session was last updated.')
-    status: str = Field('active', description="The status of the session ('active' or 'ended').")
+    status: str = Field('active', description="The status of the session ('active', 'ended', or 'archived').")
+    consolidation: SessionConsolidationInfo = Field(
+        default_factory=SessionConsolidationInfo,
+        description='Memory consolidation status and provenance.',
+    )
 
     @model_validator(mode='after')
     def validate_lineage(self) -> 'SessionEntry':
@@ -369,6 +384,10 @@ class Note(BaseModel):
 
     timestamp: datetime = Field(default_factory=datetime.now, description='When this note was written.')
     content: str = Field(..., description='The narrative continuity summary content.')
+    is_seed: bool = Field(
+        default=False,
+        description='True if auto-seeded on session start (excluded from note-based dreaming).',
+    )
 
     @model_validator(mode='before')
     @classmethod
@@ -390,6 +409,10 @@ class SessionNotes(BaseModel):
 
     session_id: str | None = Field(default=None, description='The session ID.')
     parent_session_id: str | None = Field(default=None, description='Parent session ID in the lineage DAG.')
+    consolidation: SessionConsolidationInfo = Field(
+        default_factory=SessionConsolidationInfo,
+        description='Memory consolidation status and provenance.',
+    )
     notes: list[Note] = Field(default_factory=list, description='Chronological notes.')
 
     @model_validator(mode='after')
@@ -411,6 +434,28 @@ class HarnessDelegationError(ValueError):
     def __init__(self, prompt: str):
         super().__init__(prompt)
         self.prompt = prompt
+
+
+class SessionAlreadyConsolidatedError(ValueError):
+    """
+    Raised when attempting to re-dream a session that has already been consolidated without force=True.
+    """
+
+    def __init__(
+        self,
+        session_id: str,
+        consolidated_at: datetime | None = None,
+        memory_count: int = 0,
+    ):
+        ts = consolidated_at.strftime('%Y-%m-%d %H:%M:%S') if consolidated_at else 'unknown time'
+        msg = (
+            f"Session '{session_id}' was already consolidated at {ts} "
+            f'(created {memory_count} L1 memories). Re-run with --force / force=True to re-dream.'
+        )
+        super().__init__(msg)
+        self.session_id = session_id
+        self.consolidated_at = consolidated_at
+        self.memory_count = memory_count
 
 
 class Signal(BaseModel):

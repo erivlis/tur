@@ -17,7 +17,7 @@ This reference provides a complete mapping of all agent-facing CLI commands and 
 | **Verify** | `tur verify [--strict] [--json]` *(alias: `tur memory verify`)* | `-` | Verify SHA-256 Merkle integrity and Git-anchored epistemic staleness. |
 | **Metrics** | `tur metrics [--json]` *(alias: `tur telemetry`)* | `metrics(identifier=None)` (alias: `telemetry`) | Measure token density, $C_p$, Louvain clusters, algebraic connectivity ($\lambda_2$), and modularity ($Q$). |
 | **Evolve** | `tur evolve <id> --principle ... --covenant ... [--core-type ...]` | `evolve(memory_id=..., core_type=..., derived_principle=..., ethical_covenant=...)` | Stage a lived experience as a Core Memory (`pending_approval`). |
-| **Sleep** | `tur sleep [<log>] -n <note> [--commit ...]` | `sleep(note=..., log_content=..., session_id=None)` | Consolidate session transcript or JSON payload into L1 memories and close session. |
+| **Sleep** | `tur sleep [-n <note>] [--from-notes \| --from-log <log>] [--commit ...] [--force]` | `sleep(note='', log_content=None, session_id=None, force=False, commit_payload=None)` | Consolidate session notes (default), external log, or JSON payload into L1 memories and close session. |
 | **Tired** | `tur tired [--agent-id ...] [--transcript ...]` | `tired(agent_id=None, transcript=None)` | Mark manifestation idle, stage dreaming, and close session upon consensus. |
 | **Scaffold** | `tur scaffold [--format aaif\|claude] [--output ...] [--force]` | `-` | Generate repository-level `AGENTS.md` or `CLAUDE.md` scaffolding. |
 
@@ -65,7 +65,7 @@ This reference provides a complete mapping of all agent-facing CLI commands and 
 
 - `tur-adm persona init` (`--commit` / `--skill`) / `list` / `view` / `get` / `set` / `export` / `import`
 - `tur-adm memory list` / `approve` / `view` / `forget` / `redact` / `embed`
-- `tur-adm session list` / `start` / `end` / `note`
+- `tur-adm session list` / `start` / `end` / `note` / `prune`
 - `tur-adm message inspect`
 - `tur-adm model list` / `status` / `pull` / `remove`
 - `tur-adm contract list` / `show` / `validate`

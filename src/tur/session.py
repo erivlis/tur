@@ -8,7 +8,7 @@ import sqlite3
 import time
 import uuid
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, TypeVar, cast
 from uuid import UUID
@@ -16,12 +16,16 @@ from uuid import UUID
 import yaml
 
 from tur._helpers import yaml_safe_load
-from tur.locking import FAST_LOCK_TIMEOUT_SECONDS, state_lock
+from tur.locking import FAST_LOCK_TIMEOUT_SECONDS, HEAVY_LOCK_TIMEOUT_SECONDS, state_lock
 from tur.memory import MemoryManager
 from tur.models import (
+    MemoryLink,
+    MemoryScope,
     MemoryType,
     Note,
     Persona,
+    SessionAlreadyConsolidatedError,
+    SessionConsolidationInfo,
     SessionEntry,
     SessionIndex,
     SessionNotes,
@@ -42,8 +46,16 @@ from tur.vector_clock import VectorClock
 STATE_FILENAME = 'state.yaml'
 SESSION_LOCK_FILENAME = 'session.lock'
 LOCKS_DIRNAME = '.locks'
+DEFAULT_SESSION_RETENTION_HORIZON = 20
 ALEPH_CONSERVED_MSG = 'Status: Conserved. Aleph: Restored. Carry on, Lion.'
 SAFE_IDENTIFIER_REGEX = SAFE_IDENTIFIER_RE
+
+
+def _to_naive_timestamp(dt: datetime) -> datetime:
+    """Normalizes naive or timezone-aware datetimes to naive UTC for safe comparison."""
+    if dt.tzinfo is not None:
+        return dt.astimezone(UTC).replace(tzinfo=None)
+    return dt
 
 
 def get_local_persona_dir(persona_dir: Path, workspace_dir: Path | None = None) -> Path:
@@ -91,9 +103,9 @@ def ensure_local_persona_dir(persona_dir: Path, workspace_dir: Path | None = Non
     return local_dir
 
 
-def load_session_index(persona_dir: Path) -> SessionIndex:
+def load_session_index(persona_dir: Path, workspace_dir: Path | None = None) -> SessionIndex:
     """Loads the session index from sessions.yaml or returns an empty index."""
-    index_path = get_local_persona_dir(persona_dir) / 'sessions.yaml'  # read-only path query
+    index_path = get_local_persona_dir(persona_dir, workspace_dir) / 'sessions.yaml'  # read-only path query
     if index_path.exists():
         with contextlib.suppress(Exception), open(index_path, encoding='utf-8') as f:
             data: dict = yaml_safe_load(f) or {}
@@ -115,9 +127,9 @@ def atomic_yaml_write(target_path: Path, data: Any) -> None:
                 temp_file.unlink()
 
 
-def save_session_index(persona_dir: Path, index: SessionIndex):
+def save_session_index(persona_dir: Path, index: SessionIndex, workspace_dir: Path | None = None):
     """Saves the session index to sessions.yaml atomically."""
-    index_path = ensure_local_persona_dir(persona_dir) / 'sessions.yaml'
+    index_path = ensure_local_persona_dir(persona_dir, workspace_dir) / 'sessions.yaml'
     atomic_yaml_write(index_path, index.model_dump(mode='json'))
 
 
@@ -133,7 +145,7 @@ def validate_session_id(session_id: str) -> None:
 def get_parent_session_id(session_id: str | None, persona_dir: Path | None = None) -> str | None:
     """
     Returns the parent session ID in the lineage DAG for the given session ID.
-    Checks both the session flat YAML file and sessions.yaml index.
+    Checks both the session flat YAML file (primary or archive) and sessions.yaml index.
     """
     if not session_id:
         return None
@@ -142,8 +154,8 @@ def get_parent_session_id(session_id: str | None, persona_dir: Path | None = Non
         active_id = get_active_persona_id()
         persona_dir = get_persona_path(active_id)
 
-    # Check session YAML first
-    session_file = get_session_file(persona_dir, session_id)
+    # Check session YAML first (primary or archive)
+    session_file = _resolve_session_notes_file(persona_dir, session_id)
     if session_file.exists():
         with contextlib.suppress(Exception), open(session_file, encoding='utf-8') as f:
             notes_data = yaml_safe_load(f)
@@ -187,10 +199,146 @@ def get_session_lineage(session_id: str, persona_dir: Path | None = None, max_de
     return lineage
 
 
-def get_session_file(persona_dir: Path, session_id: str) -> Path:
+def get_session_file(persona_dir: Path, session_id: str, workspace_dir: Path | None = None) -> Path:
     """Returns the flat YAML file path for a session: sessions/<session_id>.yaml"""
     validate_session_id(session_id)
-    return get_local_persona_dir(persona_dir) / 'sessions' / f'{session_id}.yaml'  # read-only path query
+    return get_local_persona_dir(persona_dir, workspace_dir) / 'sessions' / f'{session_id}.yaml'  # read-only path query
+
+
+def get_session_archive_dir(persona_dir: Path, workspace_dir: Path | None = None) -> Path:
+    """Returns the archive directory for consolidated sessions: sessions/archive/"""
+    return get_local_persona_dir(persona_dir, workspace_dir) / 'sessions' / 'archive'
+
+
+def get_archived_session_file(
+    persona_dir: Path,
+    session_id: str,
+    workspace_dir: Path | None = None,
+) -> Path:
+    """Returns the archived flat YAML file path: sessions/archive/<session_id>.yaml"""
+    validate_session_id(session_id)
+    return get_session_archive_dir(persona_dir, workspace_dir) / f'{session_id}.yaml'
+
+
+def _resolve_session_notes_file(persona_dir: Path, session_id: str, workspace_dir: Path | None = None) -> Path:
+    """Resolves active/primary session YAML path, falling back to archive if moved."""
+    primary = get_session_file(persona_dir, session_id, workspace_dir=workspace_dir)
+    if primary.exists():
+        return primary
+    archived = get_archived_session_file(persona_dir, session_id, workspace_dir=workspace_dir)
+    if archived.exists():
+        return archived
+    return primary
+
+
+def get_session_consolidation_info(
+    persona_dir: Path,
+    session_id: str,
+    workspace_dir: Path | None = None,
+) -> SessionConsolidationInfo:
+    """Loads consolidation metadata for a session from YAML or index."""
+    validate_session_id(session_id)
+    session_file = _resolve_session_notes_file(persona_dir, session_id, workspace_dir=workspace_dir)
+    if session_file.exists():
+        with contextlib.suppress(Exception), open(session_file, encoding='utf-8') as f:
+            notes_data = yaml_safe_load(f) or {}
+            session_notes = SessionNotes(**notes_data)
+            if session_notes.consolidation.consolidated:
+                return session_notes.consolidation
+
+    index = load_session_index(persona_dir, workspace_dir=workspace_dir)
+    entry = next((s for s in index.sessions if s.id == session_id), None)
+    if entry and entry.consolidation.consolidated:
+        return entry.consolidation
+    return SessionConsolidationInfo()
+
+
+def ensure_session_not_consolidated(
+    persona_dir: Path,
+    session_id: str,
+    force: bool = False,
+    workspace_dir: Path | None = None,
+) -> None:
+    """Raises SessionAlreadyConsolidatedError if the session was already consolidated and force is False."""
+    validate_session_id(session_id)
+    if force:
+        return
+    info = get_session_consolidation_info(persona_dir, session_id, workspace_dir=workspace_dir)
+    if info.consolidated:
+        raise SessionAlreadyConsolidatedError(
+            session_id,
+            consolidated_at=info.consolidated_at,
+            memory_count=len(info.derived_memory_ids),
+        )
+
+
+def mark_session_consolidated(
+    persona_dir: Path,
+    session_id: str,
+    derived_memory_ids: list[str],
+    model: str | None = None,
+    note_count: int = 0,
+    workspace_dir: Path | None = None,
+) -> SessionConsolidationInfo:
+    """
+    Records consolidation provenance onto both session YAML and sessions.yaml index.
+    Preserves and unions any previously derived_memory_ids on --force re-dreaming.
+    """
+    validate_session_id(session_id)
+
+    session_lock = ensure_local_persona_dir(persona_dir, workspace_dir) / LOCKS_DIRNAME / SESSION_LOCK_FILENAME
+    with state_lock(session_lock, timeout=FAST_LOCK_TIMEOUT_SECONDS):
+        session_file = _resolve_session_notes_file(persona_dir, session_id, workspace_dir=workspace_dir)
+        index = load_session_index(persona_dir, workspace_dir=workspace_dir)
+        existing_entry = next((s for s in index.sessions if s.id == session_id), None)
+
+        session_notes: SessionNotes | None = None
+        if session_file.exists():
+            with open(session_file, encoding='utf-8') as f:
+                raw_data = yaml_safe_load(f)
+            if isinstance(raw_data, dict):
+                session_notes = SessionNotes(**raw_data)
+                session_notes.session_id = session_notes.session_id or session_id
+
+        prior_ids: list[str] = []
+        if session_notes and session_notes.consolidation.derived_memory_ids:
+            prior_ids.extend(session_notes.consolidation.derived_memory_ids)
+        if existing_entry and existing_entry.consolidation.derived_memory_ids:
+            prior_ids.extend(existing_entry.consolidation.derived_memory_ids)
+        merged_ids = list(dict.fromkeys([*prior_ids, *derived_memory_ids]))
+
+        resolved_note_count = note_count
+        if resolved_note_count == 0 and session_notes is not None:
+            resolved_note_count = sum(
+                1 for n in session_notes.notes if not n.is_seed and n.content.strip() != 'Session started.'
+            )
+
+        consolidation_info = SessionConsolidationInfo(
+            consolidated=True,
+            consolidated_at=datetime.now(),
+            derived_memory_ids=merged_ids,
+            consolidation_model=model,
+            note_count_at_consolidation=resolved_note_count,
+        )
+
+        if session_notes is not None:
+            session_notes.consolidation = consolidation_info
+            atomic_yaml_write(session_file, session_notes.model_dump(mode='json'))
+
+        if existing_entry:
+            existing_entry.consolidation = consolidation_info
+            existing_entry.updated_at = datetime.now()
+        else:
+            index.sessions.append(
+                SessionEntry(
+                    id=session_id,
+                    status='ended',
+                    consolidation=consolidation_info,
+                )
+            )
+        save_session_index(persona_dir, index, workspace_dir=workspace_dir)
+
+    return consolidation_info
 
 
 def load_system_state(workspace_dir: Path | None = None) -> SystemState:
@@ -252,14 +400,18 @@ def compile_session_notes(persona_dir: Path, session_id: str | None) -> str:
     if not session_id:
         return ALEPH_CONSERVED_MSG
 
-    session_file = get_session_file(persona_dir, session_id)
+    session_file = _resolve_session_notes_file(persona_dir, session_id)
 
     if session_file.exists():
         with contextlib.suppress(Exception), open(session_file, encoding='utf-8') as f:
             notes_data = yaml_safe_load(f)
             session_notes = SessionNotes(**notes_data)
             if session_notes.notes:
-                sorted_notes = sorted(session_notes.notes, key=lambda x: x.timestamp, reverse=True)
+                sorted_notes = sorted(
+                    session_notes.notes,
+                    key=lambda x: _to_naive_timestamp(x.timestamp),
+                    reverse=True,
+                )
                 return sorted_notes[0].content.strip()
 
     return ALEPH_CONSERVED_MSG
@@ -358,6 +510,7 @@ def db_retry(max_retries: int = 5, initial_delay: float = 0.05, backoff_factor: 
 
 def get_session_db(session_id: str) -> Path:
     """Resolves and returns the path to the SQLite session database, ensuring parent dirs exist."""
+    validate_session_id(session_id)
     ws = resolve_workspace_dir() or Path.cwd()
     db_dir = ws / '.tur' / 'sessions' / session_id
     db_dir.mkdir(parents=True, exist_ok=True)
@@ -633,7 +786,9 @@ def start_session_logic(
                 parent_entry = next((s for s in index.sessions if s.id == parent_id), None)
                 is_fresh = True
                 if parent_entry and previous_session_id is None:
-                    is_fresh = (datetime.now() - parent_entry.updated_at).total_seconds() <= 48 * 3600
+                    is_fresh = (
+                        datetime.now() - _to_naive_timestamp(parent_entry.updated_at)
+                    ).total_seconds() <= 48 * 3600
 
                 if is_fresh:
                     prev_content = compile_session_notes(persona_dir, parent_id)
@@ -644,7 +799,7 @@ def start_session_logic(
             session_notes = SessionNotes(
                 session_id=session_id,
                 parent_session_id=parent_id,
-                notes=[Note(timestamp=datetime.now(), content=seed_content)],
+                notes=[Note(timestamp=datetime.now(), content=seed_content, is_seed=True)],
             )
             atomic_yaml_write(session_file, session_notes.model_dump(mode='json'))
 
@@ -761,10 +916,12 @@ def end_session_logic(session_id: str, identifier: str | None = None) -> str:
     active_id = get_active_persona_id(identifier)
     persona_dir = get_persona_path(active_id)
 
-    session_file = get_session_file(persona_dir, session_id)
+    session_file = _resolve_session_notes_file(persona_dir, session_id)
 
     if not session_file.exists():
         raise FileNotFoundError(f"Session '{session_id}' not found.")
+
+    is_archived = session_file.parent.name == 'archive'
 
     session_lock = ensure_local_persona_dir(persona_dir) / LOCKS_DIRNAME / SESSION_LOCK_FILENAME
     with state_lock(session_lock, timeout=FAST_LOCK_TIMEOUT_SECONDS):
@@ -774,7 +931,10 @@ def end_session_logic(session_id: str, identifier: str | None = None) -> str:
 
         existing_entry = next((s for s in index.sessions if s.id == session_id), None)
         if existing_entry:
-            existing_entry.status = 'ended'
+            if existing_entry.status != 'archived' and not is_archived:
+                existing_entry.status = 'ended'
+            elif is_archived:
+                existing_entry.status = 'archived'
             existing_entry.updated_at = datetime.now()
 
         save_session_index(persona_dir, index)
@@ -787,8 +947,7 @@ def end_session_logic(session_id: str, identifier: str | None = None) -> str:
                     state_obj = SystemState(**yaml_safe_load(f))
                 if state_obj.active_session_id == session_id:
                     state_obj.active_session_id = None
-                with open(state_path, 'w', encoding='utf-8') as f:
-                    yaml.dump(state_obj.model_dump(mode='json'), f)
+                    atomic_yaml_write(state_path, state_obj.model_dump(mode='json'))
 
     return f"Session '{session_id}' ended successfully."
 
@@ -1117,42 +1276,48 @@ def list_agents_logic(session_id: str) -> list[dict]:
 
 
 def _fetch_single_session_notes(sess_id: str, fetch_limit: int, p_dir: Path) -> list[dict]:
-    # 1. Primary: SQLite
-    with contextlib.suppress(Exception):
-        conn = get_db_connection(sess_id)
-        cursor = conn.cursor()
-        cursor.execute(
-            """
-            SELECT id, sender, recipient, type, content, timestamp, sequence, vector_clock
-            FROM signals
-            WHERE recipient = '*'
-            ORDER BY sequence ASC
-            LIMIT ?
-            """,
-            (fetch_limit,),
-        )
-        rows = cursor.fetchall()
-        conn.close()
-        if rows:
-            results = []
+    validate_session_id(sess_id)
+    if fetch_limit <= 0:
+        return []
+
+    # 1. Read SQLite 'inform' broadcasts if database already exists (never create empty DBs on read)
+    sqlite_results: list[dict] = []
+    ws = resolve_workspace_dir() or Path.cwd()
+    db_path = ws / '.tur' / 'sessions' / sess_id / 'session.db'
+    if db_path.exists():
+        with contextlib.suppress(Exception):
+            conn = get_db_connection(sess_id)
+            try:
+                cursor = conn.cursor()
+                cursor.execute(
+                    """
+                    SELECT id, sender, recipient, type, content, timestamp, sequence, vector_clock
+                    FROM signals
+                    WHERE recipient = '*' AND type = 'inform'
+                    ORDER BY sequence ASC
+                    """
+                )
+                rows = cursor.fetchall()
+            finally:
+                conn.close()
             for row in rows:
                 d = dict(row)
                 d['vector_clock'] = VectorClock(d.get('vector_clock'))
-                results.append(d)
-            return results
+                d['is_seed'] = False
+                sqlite_results.append(d)
 
-    # 2. Fallback: Flat YAML sessions/<session_id>.yaml
-    session_file = get_session_file(p_dir, sess_id)
+    # 2. Read flat YAML sessions/<session_id>.yaml (or sessions/archive/<session_id>.yaml)
+    yaml_results: list[dict] = []
+    session_file = _resolve_session_notes_file(p_dir, sess_id)
     if session_file.exists():
         with contextlib.suppress(Exception):
             with open(session_file, encoding='utf-8') as f:
                 data: dict[str, Any] = yaml_safe_load(f) or {}
             s_notes = SessionNotes(**data)
-            results = []
-            for idx, n in enumerate(s_notes.notes[:fetch_limit]):
+            for idx, n in enumerate(s_notes.notes):
                 ts_str = n.timestamp.isoformat() if hasattr(n.timestamp, 'isoformat') else str(n.timestamp)
                 sig_id = hashlib.sha256(f'{ts_str}|{n.content}'.encode()).hexdigest()
-                results.append(
+                yaml_results.append(
                     {
                         'id': sig_id,
                         'sender': 'system',
@@ -1161,11 +1326,42 @@ def _fetch_single_session_notes(sess_id: str, fetch_limit: int, p_dir: Path) -> 
                         'content': n.content,
                         'timestamp': ts_str,
                         'sequence': idx + 1,
+                        'is_seed': n.is_seed,
                     }
                 )
-            return results
 
-    return []
+    if not yaml_results:
+        return sqlite_results[-fetch_limit:]
+    if not sqlite_results:
+        return yaml_results[-fetch_limit:]
+
+    # 3. Merge YAML and SQLite: preserve every YAML note (including pre-SQLite or rate-limited notes),
+    # enrich matching non-seed entries with SQLite sender/vector_clock, and append SQLite-only broadcasts.
+    consumed_sqlite: set[int] = set()
+    merged: list[dict] = []
+    for y_note in yaml_results:
+        entry = dict(y_note)
+        if not entry.get('is_seed', False):
+            y_content = str(entry.get('content', '')).strip()
+            for s_idx, s_note in enumerate(sqlite_results):
+                if s_idx in consumed_sqlite:
+                    continue
+                if str(s_note.get('content', '')).strip() == y_content:
+                    entry['id'] = s_note['id']
+                    entry['sender'] = s_note['sender']
+                    entry['vector_clock'] = s_note['vector_clock']
+                    consumed_sqlite.add(s_idx)
+                    break
+        merged.append(entry)
+
+    for s_idx, s_note in enumerate(sqlite_results):
+        if s_idx not in consumed_sqlite:
+            merged.append(s_note)
+
+    for seq_idx, item in enumerate(merged, start=1):
+        item['sequence'] = seq_idx
+
+    return merged[-fetch_limit:]
 
 
 def read_notes_logic(
@@ -1309,33 +1505,43 @@ def tired_logic(session_id: str, agent_id: str, transcript: str | None = None) -
                     unique_contents.add(content)
                     deduped_memories.append(mem)
 
-            saved_count = 0
+            derived_ids: list[str] = []
+            session_links = [MemoryLink(uri=f'tur://session/{session_id}', relation='consolidated_from')]
             for mem_data in deduped_memories:
                 with contextlib.suppress(Exception):
+                    raw_tags = mem_data.get('tags', []) if isinstance(mem_data, dict) else mem_data.tags
                     memory = Memory(
                         type=mem_data.get('type', 'fact') if isinstance(mem_data, dict) else mem_data.type,
-                        scope=mem_data.get('scope', 'local') if isinstance(mem_data, dict) else mem_data.scope,
-                        tags=[
-                            *(mem_data.get('tags', []) if isinstance(mem_data, dict) else mem_data.tags),
-                            'dreaming',
-                            'consolidated',
-                        ],
+                        scope=(
+                            mem_data.get('scope', MemoryScope.INCARNATION)
+                            if isinstance(mem_data, dict)
+                            else mem_data.scope
+                        ),
+                        tags=list(dict.fromkeys([*raw_tags, 'dreaming', 'consolidated'])),
                         content=(mem_data.get('content') if isinstance(mem_data, dict) else mem_data.content) or '',
+                        links=list(session_links),
                         source_session=session_id,
                     )
                     memory_manager.save(memory)
-                    saved_count += 1
+                    derived_ids.append(memory.id)
 
             conn.execute('DELETE FROM staged_memories')
-            end_session_logic(session_id, identifier=active_id)
 
     conn.close()
-    return f'Consensus sleep reached. Consolidated {saved_count} memories across manifestations. Session ended.'
+    mark_session_consolidated(
+        persona_dir,
+        session_id,
+        derived_memory_ids=derived_ids,
+        model='swarm-consensus',
+    )
+    end_session_logic(session_id, identifier=active_id)
+    rotate_session_archive(persona_dir)
+    return f'Consensus sleep reached. Consolidated {len(derived_ids)} memories across manifestations. Session ended.'
 
 
 def note_logic(content: str, session_id: str | None = None, identifier: str | None = None) -> str:
     """
-    Common business logic for appending a note to a session's notes.yaml and the SQLite db.
+    Common business logic for appending a note to a session's YAML file and the SQLite db.
     """
     active_id = get_active_persona_id(identifier)
     persona_dir = get_persona_path(active_id)
@@ -1343,25 +1549,30 @@ def note_logic(content: str, session_id: str | None = None, identifier: str | No
     resolved_session_id = session_id or get_active_session_id()
 
     if resolved_session_id:
+        is_archived = False
         session_lock = ensure_local_persona_dir(persona_dir) / LOCKS_DIRNAME / SESSION_LOCK_FILENAME
         with state_lock(session_lock, timeout=FAST_LOCK_TIMEOUT_SECONDS):
-            session_file = get_session_file(persona_dir, resolved_session_id)
+            session_file = _resolve_session_notes_file(persona_dir, resolved_session_id)
+            is_archived = session_file.parent.name == 'archive'
             session_file.parent.mkdir(parents=True, exist_ok=True)
 
             notes_list = []
             parent_id = None
+            consolidation_info = SessionConsolidationInfo()
             if session_file.exists():
                 with contextlib.suppress(Exception), open(session_file, encoding='utf-8') as f:
                     notes_data = yaml_safe_load(f)
                     session_notes = SessionNotes(**notes_data)
                     notes_list = session_notes.notes
                     parent_id = session_notes.parent_session_id
+                    consolidation_info = session_notes.consolidation
 
             note_item = Note(timestamp=datetime.now(), content=content.strip())
             notes_list.append(note_item)
             session_notes = SessionNotes(
                 session_id=resolved_session_id,
                 parent_session_id=parent_id,
+                consolidation=consolidation_info,
                 notes=notes_list,
             )
             atomic_yaml_write(session_file, session_notes.model_dump(mode='json'))
@@ -1373,29 +1584,346 @@ def note_logic(content: str, session_id: str | None = None, identifier: str | No
                 if parent_id and not existing_entry.parent_session_id:
                     existing_entry.parent_session_id = parent_id
             else:
-                new_entry = SessionEntry(id=resolved_session_id, parent_session_id=parent_id, status='active')
+                new_entry = SessionEntry(
+                    id=resolved_session_id,
+                    parent_session_id=parent_id,
+                    status='archived' if is_archived else 'active',
+                )
                 index.sessions.append(new_entry)
             save_session_index(persona_dir, index)
 
-        # Mirror note to SQLite database
-        with contextlib.suppress(Exception):
-            message_logic(
-                session_id=resolved_session_id,
-                sender=os.environ.get('TUR_AGENT_ID') or 'legacy_agent',
-                recipient='*',
-                content=note_item.content,
-                type_='inform',
-            )
+        # Mirror note to SQLite database only for non-archived sessions (avoid resurrecting pruned DBs)
+        if not is_archived:
+            with contextlib.suppress(Exception):
+                message_logic(
+                    session_id=resolved_session_id,
+                    sender=os.environ.get('TUR_AGENT_ID') or 'legacy_agent',
+                    recipient='*',
+                    content=note_item.content,
+                    type_='inform',
+                )
 
         return f"Note successfully saved for '{active_id}' in session '{resolved_session_id}'"
 
     else:
         index = load_session_index(persona_dir)
         if index.sessions:
-            sorted_sessions = sorted(index.sessions, key=lambda s: s.updated_at, reverse=True)
+            sorted_sessions = sorted(index.sessions, key=lambda s: _to_naive_timestamp(s.updated_at), reverse=True)
             return note_logic(content, session_id=sorted_sessions[0].id, identifier=identifier)
         else:
             raise ValueError(f"No active session found for persona '{active_id}'. Run 'wake' first.")
+
+
+def _unlink_session_db(session_id: str, workspace_dir: Path | None = None) -> bool:
+    """Removes the SQLite database (and WAL/SHM sidecars only after main DB removal) if present."""
+    validate_session_id(session_id)
+    ws = workspace_dir or resolve_workspace_dir() or Path.cwd()
+    sess_dir = ws / '.tur' / 'sessions' / session_id
+    db_path = sess_dir / 'session.db'
+    removed = False
+    if db_path.exists():
+        with contextlib.suppress(OSError):
+            db_path.unlink()
+            removed = True
+    # Only remove WAL/SHM sidecars if the main DB file is gone (prevents WAL corruption when DB is open)
+    if not db_path.exists():
+        for suffix in ('-wal', '-shm'):
+            sidecar = Path(f'{db_path}{suffix}')
+            if sidecar.exists():
+                with contextlib.suppress(OSError):
+                    sidecar.unlink()
+    if sess_dir.exists() and sess_dir.is_dir():
+        with contextlib.suppress(OSError):
+            if not any(sess_dir.iterdir()):
+                sess_dir.rmdir()
+    return removed
+
+
+def rotate_session_archive(
+    persona_dir: Path,
+    retention_horizon: int = DEFAULT_SESSION_RETENTION_HORIZON,
+    workspace_dir: Path | None = None,
+) -> list[str]:
+    """
+    Enforces a bounded horizon of consolidated sessions in the primary sessions directory.
+    Older consolidated YAML manifests are moved to sessions/archive/ and their SQLite DBs unlinked.
+    Returns the list of rotated session IDs.
+    """
+    if retention_horizon < 0:
+        raise ValueError(f'retention_horizon must be >= 0, got {retention_horizon}')
+
+    sessions_dir = get_local_persona_dir(persona_dir, workspace_dir) / 'sessions'
+    if not sessions_dir.exists():
+        return []
+
+    archive_dir = get_session_archive_dir(persona_dir, workspace_dir)
+    session_lock = ensure_local_persona_dir(persona_dir, workspace_dir) / LOCKS_DIRNAME / SESSION_LOCK_FILENAME
+    with state_lock(session_lock, timeout=HEAVY_LOCK_TIMEOUT_SECONDS):
+        index = load_session_index(persona_dir, workspace_dir=workspace_dir)
+        entry_map = {s.id: s for s in index.sessions}
+        active_ids = {x for x in (index.active_session_id, get_active_session_id(workspace_dir)) if x}
+        candidates: list[tuple[datetime, str, Path]] = []
+
+        for yaml_path in sessions_dir.glob('*.yaml'):
+            sess_id = yaml_path.stem
+            if not is_session_identifier(sess_id):
+                continue
+            entry = entry_map.get(sess_id)
+            if sess_id in active_ids or (entry and entry.status == 'active'):
+                continue
+
+            notes_obj: SessionNotes | None = None
+            with contextlib.suppress(Exception), open(yaml_path, encoding='utf-8') as f:
+                data = yaml_safe_load(f) or {}
+                notes_obj = SessionNotes(**data)
+
+            is_cons = bool(
+                (notes_obj and notes_obj.consolidation.consolidated) or (entry and entry.consolidation.consolidated)
+            )
+            if not is_cons:
+                continue
+
+            sort_ts = _to_naive_timestamp(
+                (notes_obj.consolidation.consolidated_at if notes_obj else None)
+                or (entry.consolidation.consolidated_at if entry else None)
+                or (entry.updated_at if entry else datetime.fromtimestamp(yaml_path.stat().st_mtime))
+            )
+            candidates.append((sort_ts, sess_id, yaml_path))
+
+        candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        overflow = candidates[retention_horizon:]
+        if not overflow:
+            return []
+
+        archive_dir.mkdir(parents=True, exist_ok=True)
+        rotated: list[str] = []
+        try:
+            for _ts, sess_id, yaml_path in overflow:
+                dest_path = archive_dir / yaml_path.name
+                os.replace(yaml_path, dest_path)
+                _unlink_session_db(sess_id, workspace_dir=workspace_dir)
+                entry = entry_map.get(sess_id)
+                if entry:
+                    entry.status = 'archived'
+                rotated.append(sess_id)
+        finally:
+            if rotated:
+                save_session_index(persona_dir, index, workspace_dir=workspace_dir)
+
+        return rotated
+
+
+def _collect_prune_candidates(
+    sessions_dir: Path,
+    archive_dir: Path,
+    entry_map: dict[str, SessionEntry],
+    active_ids: set[str],
+) -> dict[str, tuple[datetime, Path | None, Path | None]]:
+    records: dict[str, tuple[datetime, Path | None, Path | None]] = {}
+
+    def _scan(folder: Path, is_archive: bool) -> None:
+        if not folder.exists():
+            return
+        for yaml_path in folder.glob('*.yaml'):
+            sess_id = yaml_path.stem
+            if not is_session_identifier(sess_id):
+                continue
+            entry = entry_map.get(sess_id)
+            if sess_id in active_ids or (entry and entry.status == 'active'):
+                continue
+            if sess_id in records:
+                existing_ts, existing_prim, existing_arch = records[sess_id]
+                records[sess_id] = (
+                    existing_ts,
+                    existing_prim or (None if is_archive else yaml_path),
+                    existing_arch or (yaml_path if is_archive else None),
+                )
+                continue
+            notes_obj: SessionNotes | None = None
+            with contextlib.suppress(Exception), open(yaml_path, encoding='utf-8') as f:
+                notes_obj = SessionNotes(**(yaml_safe_load(f) or {}))
+            is_cons = is_archive or bool(
+                (notes_obj and notes_obj.consolidation.consolidated) or (entry and entry.consolidation.consolidated)
+            )
+            if not is_cons:
+                continue
+            ref_ts = _to_naive_timestamp(
+                (notes_obj.consolidation.consolidated_at if notes_obj else None)
+                or (entry.consolidation.consolidated_at if entry else None)
+                or (entry.updated_at if entry else datetime.fromtimestamp(yaml_path.stat().st_mtime))
+            )
+            records[sess_id] = (ref_ts, None if is_archive else yaml_path, yaml_path if is_archive else None)
+
+    _scan(sessions_dir, is_archive=False)
+    _scan(archive_dir, is_archive=True)
+    return records
+
+
+def _vacuum_session_dbs(
+    ws: Path,
+    dry_run: bool,
+    allowed_session_ids: set[str],
+    active_ids: set[str],
+) -> list[str]:
+    dbs_vacuumed: list[str] = []
+    db_root = ws / '.tur' / 'sessions'
+    if not db_root.exists():
+        return dbs_vacuumed
+    for sess_dir in sorted(db_root.iterdir()):
+        if not sess_dir.is_dir() or sess_dir.is_symlink():
+            continue
+        sess_id = sess_dir.name
+        if not is_session_identifier(sess_id) or sess_id in active_ids or sess_id not in allowed_session_ids:
+            continue
+        db_path = sess_dir / 'session.db'
+        if not db_path.exists() or db_path.is_symlink():
+            continue
+        if dry_run:
+            dbs_vacuumed.append(sess_id)
+            continue
+        with contextlib.suppress(sqlite3.Error):
+            conn = sqlite3.connect(str(db_path), timeout=5.0)
+            try:
+                conn.execute('VACUUM;')
+            finally:
+                conn.close()
+            dbs_vacuumed.append(sess_id)
+    return dbs_vacuumed
+
+
+def _apply_prune_targets(
+    ordered: list[tuple[str, tuple[datetime, Path | None, Path | None]]],
+    prune_targets: set[str],
+    ws: Path,
+    archive_dir: Path,
+    index: SessionIndex,
+    entry_map: dict[str, SessionEntry],
+    delete: bool,
+    dry_run: bool,
+) -> tuple[list[str], list[str], list[str]]:
+    archived_ids: list[str] = []
+    deleted_ids: list[str] = []
+    dbs_unlinked: list[str] = []
+
+    for sess_id, (_ref_ts, primary_path, arch_path) in ordered:
+        if sess_id not in prune_targets:
+            continue
+
+        if (ws / '.tur' / 'sessions' / sess_id / 'session.db').exists() and (
+            dry_run or _unlink_session_db(sess_id, workspace_dir=ws)
+        ):
+            dbs_unlinked.append(sess_id)
+
+        if delete:
+            if not dry_run:
+                if primary_path and primary_path.exists():
+                    primary_path.unlink()
+                if arch_path and arch_path.exists():
+                    arch_path.unlink()
+                index.sessions = [s for s in index.sessions if s.id != sess_id]
+            deleted_ids.append(sess_id)
+        elif primary_path and primary_path.exists():
+            if not dry_run:
+                archive_dir.mkdir(parents=True, exist_ok=True)
+                os.replace(primary_path, archive_dir / primary_path.name)
+                if entry := entry_map.get(sess_id):
+                    entry.status = 'archived'
+            archived_ids.append(sess_id)
+
+    return archived_ids, deleted_ids, dbs_unlinked
+
+
+def prune_sessions_logic(
+    identifier: str | None = None,
+    keep: int | None = None,
+    max_age_days: int | None = None,
+    vacuum: bool = False,
+    delete: bool = False,
+    dry_run: bool = False,
+    workspace_dir: Path | None = None,
+) -> dict[str, list[str]]:
+    """
+    Prunes historical consolidated sessions according to retention count (--keep)
+    and/or age (--max-age-days), unlinking old SQLite databases and optionally running VACUUM.
+    """
+    if keep is not None and keep < 0:
+        raise ValueError(f'keep must be >= 0, got {keep}')
+    if max_age_days is not None and max_age_days < 0:
+        raise ValueError(f'max_age_days must be >= 0, got {max_age_days}')
+
+    active_id = get_active_persona_id(identifier)
+    persona_dir = get_persona_path(active_id)
+    local_dir = (
+        get_local_persona_dir(persona_dir, workspace_dir)
+        if dry_run
+        else ensure_local_persona_dir(persona_dir, workspace_dir)
+    )
+    sessions_dir = local_dir / 'sessions'
+    archive_dir = get_session_archive_dir(persona_dir, workspace_dir)
+    ws = workspace_dir or resolve_workspace_dir() or Path.cwd()
+
+    no_retention_bounds = keep is None and max_age_days is None and not vacuum
+    effective_keep = DEFAULT_SESSION_RETENTION_HORIZON if no_retention_bounds else keep
+
+    archived_ids: list[str] = []
+    deleted_ids: list[str] = []
+    dbs_unlinked: list[str] = []
+    persona_session_ids: set[str] = set()
+    active_ids: set[str] = set()
+
+    lock_cm = (
+        contextlib.nullcontext()
+        if dry_run
+        else state_lock(local_dir / LOCKS_DIRNAME / SESSION_LOCK_FILENAME, timeout=HEAVY_LOCK_TIMEOUT_SECONDS)
+    )
+    with lock_cm:
+        index = load_session_index(persona_dir, workspace_dir=workspace_dir)
+        entry_map = {s.id: s for s in index.sessions}
+        active_ids = {x for x in (index.active_session_id, get_active_session_id(ws)) if x}
+        records = _collect_prune_candidates(sessions_dir, archive_dir, entry_map, active_ids)
+
+        ordered = sorted(records.items(), key=lambda item: (item[1][0], item[0]), reverse=True)
+        prune_targets: set[str] = set()
+
+        if effective_keep is not None:
+            prune_targets.update(sess_id for sess_id, _ in ordered[effective_keep:])
+
+        if max_age_days is not None:
+            cutoff = datetime.now() - timedelta(days=max_age_days)
+            prune_targets.update(sess_id for sess_id, (ref_ts, _prim, _arch) in ordered if ref_ts < cutoff)
+
+        try:
+            archived_ids, deleted_ids, dbs_unlinked = _apply_prune_targets(
+                ordered=ordered,
+                prune_targets=prune_targets,
+                ws=ws,
+                archive_dir=archive_dir,
+                index=index,
+                entry_map=entry_map,
+                delete=delete,
+                dry_run=dry_run,
+            )
+        finally:
+            if not dry_run and (archived_ids or deleted_ids):
+                save_session_index(persona_dir, index, workspace_dir=workspace_dir)
+
+        persona_session_ids.update(s.id for s in index.sessions)
+        for folder in (sessions_dir, archive_dir):
+            if folder.exists():
+                persona_session_ids.update(p.stem for p in folder.glob('*.yaml') if is_session_identifier(p.stem))
+
+    dbs_vacuumed = (
+        _vacuum_session_dbs(ws, dry_run=dry_run, allowed_session_ids=persona_session_ids, active_ids=active_ids)
+        if vacuum
+        else []
+    )
+
+    return {
+        'archived': archived_ids,
+        'deleted': deleted_ids,
+        'dbs_unlinked': dbs_unlinked,
+        'dbs_vacuumed': dbs_vacuumed,
+    }
 
 
 def get_persona_status_summary(
@@ -1431,6 +1959,8 @@ def get_persona_status_summary(
     note_count = 0
     latest_note = None
     latest_note_snippet = '-'
+    session_consolidated = False
+    derived_memory_count = 0
 
     index = load_session_index(persona_dir)
     if target_session_id:
@@ -1442,25 +1972,31 @@ def get_persona_status_summary(
             if hasattr(entry, 'updated_at') and entry.updated_at:
                 session_updated = entry.updated_at.strftime('%Y-%m-%d %H:%M:%S')
 
-        notes_yaml_path = get_session_file(persona_dir, target_session_id)
+        notes_yaml_path = _resolve_session_notes_file(persona_dir, target_session_id)
         if notes_yaml_path.exists():
             with contextlib.suppress(Exception), open(notes_yaml_path, encoding='utf-8') as f:
                 notes_data = yaml_safe_load(f)
                 session_notes = SessionNotes(**notes_data)
                 note_count = len(session_notes.notes)
                 if session_notes.notes:
-                    last = max(session_notes.notes, key=lambda n: n.timestamp)
+                    last = max(session_notes.notes, key=lambda n: _to_naive_timestamp(n.timestamp))
                     latest_note = last.content[:200]
                     snippet = last.content[:80].replace('\n', ' ')
                     if len(last.content) > 80:
                         snippet += '…'
                     latest_note_snippet = snippet
     elif index.sessions:
-        most_recent = max(index.sessions, key=lambda s: s.updated_at)
+        most_recent = max(index.sessions, key=lambda s: _to_naive_timestamp(s.updated_at))
         target_session_id = most_recent.id
         session_status = most_recent.status + ' (last)'
         if hasattr(most_recent, 'updated_at') and most_recent.updated_at:
             session_updated = most_recent.updated_at.strftime('%Y-%m-%d %H:%M:%S')
+
+    if target_session_id:
+        with contextlib.suppress(Exception):
+            cons_info = get_session_consolidation_info(persona_dir, target_session_id)
+            session_consolidated = cons_info.consolidated
+            derived_memory_count = len(cons_info.derived_memory_ids)
 
     # Memory stats
     memory_manager = MemoryManager(base_dir=persona_dir)
@@ -1485,6 +2021,8 @@ def get_persona_status_summary(
         'session_status': session_status,
         'session_created': session_created,
         'session_updated': session_updated,
+        'session_consolidated': session_consolidated,
+        'derived_memory_count': derived_memory_count,
         'note_count': note_count,
         'latest_note': latest_note,
         'latest_note_snippet': latest_note_snippet,
