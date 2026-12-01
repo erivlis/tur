@@ -469,3 +469,229 @@ def test_read_notes_include_previous_and_previous_keyword(mock_session_workspace
     contents = [n['content'] for n in combined_notes]
     assert any('P1 Note' in c for c in contents)
     assert any('P2 Note' in c for c in contents)
+
+
+def test_note_logic_preserves_consolidation_metadata(mock_session_workspace):
+    _tmp_path, persona_id = mock_session_workspace
+    p_dir = persona.get_persona_path(persona_id)
+
+    session.start_session_logic('sess-preserve-cons', identifier=persona_id)
+    session.mark_session_consolidated(
+        p_dir,
+        'sess-preserve-cons',
+        derived_memory_ids=['mem-1'],
+        model='gemini-3.1-pro-preview',
+        note_count=1,
+    )
+
+    session.note_logic('Late trailing note.', session_id='sess-preserve-cons', identifier=persona_id)
+    info = session.get_session_consolidation_info(p_dir, 'sess-preserve-cons')
+    assert info.consolidated is True
+    assert info.derived_memory_ids == ['mem-1']
+
+
+def test_rotate_session_archive_bounded_horizon(mock_session_workspace):
+    tmp_path, persona_id = mock_session_workspace
+    p_dir = persona.get_persona_path(persona_id)
+
+    # Create 22 consolidated, ended sessions with SQLite DBs + 1 unconsolidated + 1 active
+    base_ts = datetime(2026, 1, 1, 12, 0, 0)
+    for i in range(22):
+        sid = f'sess-rot-{i:02d}'
+        session.start_session_logic(sid, identifier=persona_id)
+        session.note_logic(f'Note {i}', session_id=sid, identifier=persona_id)
+        session.end_session_logic(sid, identifier=persona_id)
+        session.mark_session_consolidated(p_dir, sid, derived_memory_ids=[f'mem-{i}'])
+        # Deterministic ordering via consolidated_at
+        notes_file = session.get_session_file(p_dir, sid)
+        with open(notes_file, encoding='utf-8') as f:
+            raw = yaml.safe_load(f)
+        raw['consolidation']['consolidated_at'] = (base_ts + timedelta(minutes=i)).isoformat()
+        session.atomic_yaml_write(notes_file, raw)
+        assert (tmp_path / '.tur' / 'sessions' / sid / 'session.db').exists()
+
+    session.start_session_logic('sess-uncons', identifier=persona_id)
+    session.note_logic('Keep unconsolidated in primary.', session_id='sess-uncons', identifier=persona_id)
+    session.end_session_logic('sess-uncons', identifier=persona_id)
+
+    session.start_session_logic('sess-active-keep', identifier=persona_id)
+
+    rotated = session.rotate_session_archive(p_dir, retention_horizon=20, workspace_dir=tmp_path)
+    assert set(rotated) == {'sess-rot-00', 'sess-rot-01'}
+
+    for old_sid in rotated:
+        assert not session.get_session_file(p_dir, old_sid).exists()
+        assert session.get_archived_session_file(p_dir, old_sid).exists()
+        assert not (tmp_path / '.tur' / 'sessions' / old_sid / 'session.db').exists()
+
+        # Reading archived notes must succeed AND must NOT recreate session.db
+        notes = session.read_notes_logic(old_sid, persona_dir=p_dir)
+        assert any('Note' in n['content'] for n in notes)
+        assert not (tmp_path / '.tur' / 'sessions' / old_sid / 'session.db').exists()
+
+    index = session.load_session_index(p_dir)
+    statuses = {s.id: s.status for s in index.sessions}
+    assert statuses['sess-rot-00'] == 'archived'
+    assert statuses['sess-rot-01'] == 'archived'
+    assert statuses['sess-uncons'] == 'ended'
+    assert statuses['sess-active-keep'] == 'active'
+    assert session.get_session_file(p_dir, 'sess-uncons').exists()
+
+
+def test_prune_sessions_logic_keep_age_vacuum_delete(mock_session_workspace):
+    tmp_path, persona_id = mock_session_workspace
+    p_dir = persona.get_persona_path(persona_id)
+
+    for i in range(5):
+        sid = f'sess-prune-{i:02d}'
+        session.start_session_logic(sid, identifier=persona_id)
+        session.note_logic(f'Prune note {i}', session_id=sid, identifier=persona_id)
+        session.end_session_logic(sid, identifier=persona_id)
+        session.mark_session_consolidated(p_dir, sid, derived_memory_ids=[f'm-{i}'])
+        notes_file = session.get_session_file(p_dir, sid)
+        with open(notes_file, encoding='utf-8') as f:
+            raw = yaml.safe_load(f)
+        raw['consolidation']['consolidated_at'] = (datetime.now() - timedelta(days=9 - i)).isoformat()
+        session.atomic_yaml_write(notes_file, raw)
+
+    # Dry run keep=3 should report 2 candidates without mutating
+    dry_res = session.prune_sessions_logic(identifier=persona_id, keep=3, dry_run=True, workspace_dir=tmp_path)
+    assert set(dry_res['archived']) == {'sess-prune-00', 'sess-prune-01'}
+    assert session.get_session_file(p_dir, 'sess-prune-00').exists()
+
+    # Actual prune keep=3 -> archives 00 & 01, unlinks their DBs
+    res = session.prune_sessions_logic(identifier=persona_id, keep=3, vacuum=True, workspace_dir=tmp_path)
+    assert set(res['archived']) == {'sess-prune-00', 'sess-prune-01'}
+    assert set(res['dbs_unlinked']) == {'sess-prune-00', 'sess-prune-01'}
+    assert len(res['dbs_vacuumed']) >= 3
+    assert session.get_archived_session_file(p_dir, 'sess-prune-00').exists()
+
+    # Prune with max_age_days=7 & delete=True permanently removes >=7-day old sessions (00, 01, 02)
+    del_res = session.prune_sessions_logic(
+        identifier=persona_id,
+        max_age_days=7,
+        delete=True,
+        workspace_dir=tmp_path,
+    )
+    assert set(del_res['deleted']) == {'sess-prune-00', 'sess-prune-01', 'sess-prune-02'}
+    assert not session.get_archived_session_file(p_dir, 'sess-prune-00').exists()
+    assert not session.get_session_file(p_dir, 'sess-prune-02').exists()
+
+
+def test_yaml_sqlite_merge_preserves_yaml_notes_and_filters_iasp(mock_session_workspace):
+    _tmp_path, persona_id = mock_session_workspace
+    p_dir = persona.get_persona_path(persona_id)
+
+    # Seed legacy YAML-only session with 2 prior notes
+    sess_file = session.get_session_file(p_dir, 'sess-merge-test')
+    sess_file.parent.mkdir(parents=True, exist_ok=True)
+    legacy = SessionNotes(
+        session_id='sess-merge-test',
+        notes=[
+            Note(timestamp=datetime.now(), content='Legacy YAML note 1'),
+            Note(timestamp=datetime.now(), content='Legacy YAML note 2'),
+        ],
+    )
+    session.atomic_yaml_write(sess_file, legacy.model_dump(mode='json'))
+
+    # Initialize SQLite session DB and append 12 new notes (exceeding 10/min rate limit)
+    # plus a SQLite-only inform broadcast and a non-inform warn signal
+    conn = session.get_db_connection('sess-merge-test')
+    try:
+        session.init_db(conn)
+    finally:
+        conn.close()
+    for i in range(12):
+        session.note_logic(f'New note {i}', session_id='sess-merge-test', identifier=persona_id)
+    session.message_logic(
+        session_id='sess-merge-test',
+        sender='peer_agent',
+        recipient='*',
+        content='Peer inform broadcast',
+        type_='inform',
+    )
+    session.message_logic(
+        session_id='sess-merge-test',
+        sender='watchdog',
+        recipient='*',
+        content='Rate limit warning signal',
+        type_='warn',
+    )
+
+    notes = session.read_notes_logic('sess-merge-test', limit=50, persona_dir=p_dir)
+    contents = [n['content'] for n in notes]
+    assert 'Legacy YAML note 1' in contents
+    assert 'Legacy YAML note 2' in contents
+    assert 'New note 11' in contents
+    assert 'Peer inform broadcast' in contents
+    assert 'Rate limit warning signal' not in contents
+
+
+def test_archive_read_write_conservation_across_helpers(mock_session_workspace):
+    tmp_path, persona_id = mock_session_workspace
+    p_dir = persona.get_persona_path(persona_id)
+
+    session.start_session_logic('sess-arch-parent', identifier=persona_id)
+    session.note_logic('Parent archived note.', session_id='sess-arch-parent', identifier=persona_id)
+    session.end_session_logic('sess-arch-parent', identifier=persona_id)
+    session.mark_session_consolidated(p_dir, 'sess-arch-parent', derived_memory_ids=['m-1'])
+
+    session.start_session_logic('sess-arch-child', previous_session_id='sess-arch-parent', identifier=persona_id)
+    session.note_logic('Child archived note.', session_id='sess-arch-child', identifier=persona_id)
+    session.end_session_logic('sess-arch-child', identifier=persona_id)
+    session.mark_session_consolidated(p_dir, 'sess-arch-child', derived_memory_ids=['m-2'])
+
+    session.rotate_session_archive(p_dir, retention_horizon=0, workspace_dir=tmp_path)
+    assert session.get_archived_session_file(p_dir, 'sess-arch-child').exists()
+    assert not (tmp_path / '.tur' / 'sessions' / 'sess-arch-child' / 'session.db').exists()
+
+    # Read helpers must resolve archived files seamlessly
+    assert session.get_parent_session_id('sess-arch-child', p_dir) == 'sess-arch-parent'
+    assert 'Child archived note.' in session.compile_session_notes(p_dir, 'sess-arch-child')
+
+    # Appending note to archived session must update archive YAML and NOT resurrect session.db
+    session.note_logic('Post-archive addendum.', session_id='sess-arch-child', identifier=persona_id)
+    assert not (tmp_path / '.tur' / 'sessions' / 'sess-arch-child' / 'session.db').exists()
+    assert not session.get_session_file(p_dir, 'sess-arch-child').exists()
+
+    # Ending an archived session must preserve status='archived'
+    session.end_session_logic('sess-arch-child', identifier=persona_id)
+    index = session.load_session_index(p_dir)
+    entry = next(s for s in index.sessions if s.id == 'sess-arch-child')
+    assert entry.status == 'archived'
+
+
+def test_path_traversal_and_negative_bounds_rejected(mock_session_workspace):
+    tmp_path, persona_id = mock_session_workspace
+    p_dir = persona.get_persona_path(persona_id)
+
+    with pytest.raises(ValueError):
+        session.get_session_db('../escape')
+    with pytest.raises(ValueError):
+        session.ensure_session_not_consolidated(p_dir, '../escape', force=True)
+    with pytest.raises(ValueError):
+        session.prune_sessions_logic(identifier=persona_id, keep=-1, workspace_dir=tmp_path)
+    with pytest.raises(ValueError):
+        session.prune_sessions_logic(identifier=persona_id, max_age_days=-5, workspace_dir=tmp_path)
+
+
+def test_legacy_pre_ep0152_yaml_backwards_compat(mock_session_workspace):
+    _tmp_path, persona_id = mock_session_workspace
+    p_dir = persona.get_persona_path(persona_id)
+
+    sess_file = session.get_session_file(p_dir, 'sess-pre-ep0152')
+    sess_file.parent.mkdir(parents=True, exist_ok=True)
+    sess_file.write_text(
+        'session_id: sess-pre-ep0152\n'
+        'notes:\n'
+        '  - timestamp: "2026-01-01T10:00:00"\n'
+        '    content: "Legacy note without is_seed or consolidation"\n',
+        encoding='utf-8',
+    )
+    info = session.get_session_consolidation_info(p_dir, 'sess-pre-ep0152')
+    assert info.consolidated is False
+    notes = session.read_notes_logic('sess-pre-ep0152', persona_dir=p_dir)
+    assert len(notes) == 1
+    assert notes[0]['is_seed'] is False
+
+

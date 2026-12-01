@@ -999,3 +999,50 @@ def test_wizard_select_persona_empty(mock_workspace):
     index = PersonaIndex(personas=[])
     res = wizards.select_persona_wizard(index)
     assert res is None
+
+
+def test_admin_session_prune_cli_and_list_consolidated(mock_workspace):
+    persona_id = '7544202e-92f5-40ce-adfb-e4b0eae6c262'
+    p_dir = persona.get_persona_path(persona_id)
+
+    for i in range(3):
+        sid = f'sess-adm-prune-{i}'
+        session.start_session_logic(sid, identifier=persona_id)
+        session.note_logic(f'Note {i}', session_id=sid, identifier=persona_id)
+        session.end_session_logic(sid, identifier=persona_id)
+        session.mark_session_consolidated(p_dir, sid, derived_memory_ids=[f'mem-{i}'])
+
+    list_res = runner.invoke(admin_app, ['session', 'list', 'Ariel'])
+    assert list_res.exit_code == 0
+    assert 'Consolidated' in list_res.stdout
+    assert 'yes' in list_res.stdout
+
+    dry_res = runner.invoke(admin_app, ['session', 'prune', 'Ariel', '--keep', '1', '--vacuum', '--dry-run'])
+    assert dry_res.exit_code == 0
+    assert '[DRY RUN] Session prune complete' in dry_res.stdout
+    assert 'archived=2' in dry_res.stdout
+
+    prune_res = runner.invoke(admin_app, ['session', 'prune', 'Ariel', '--keep', '1', '--vacuum'])
+    assert prune_res.exit_code == 0
+    assert 'Session prune complete' in prune_res.stdout
+    assert 'archived=2' in prune_res.stdout
+
+    # Viewing a note from an archived session must succeed
+    note_res = runner.invoke(admin_app, ['session', 'note', '1', '--session-id', 'sess-adm-prune-0'])
+    assert note_res.exit_code == 0
+    assert 'sess-adm-prune-0' in note_res.stdout
+
+    # Negative --keep rejected by Typer
+    neg_res = runner.invoke(admin_app, ['session', 'prune', 'Ariel', '--keep', '-1'])
+    assert neg_res.exit_code != 0
+
+    # --delete without --yes aborts on 'n' and proceeds with --yes
+    abort_res = runner.invoke(admin_app, ['session', 'prune', 'Ariel', '--keep', '1', '--delete'], input='n\n')
+    assert abort_res.exit_code == 1
+    assert 'aborted' in abort_res.stdout.lower()
+
+    del_res = runner.invoke(admin_app, ['session', 'prune', 'Ariel', '--keep', '1', '--delete', '--yes'])
+    assert del_res.exit_code == 0
+    assert 'deleted=2' in del_res.stdout
+
+

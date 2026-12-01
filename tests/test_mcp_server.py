@@ -141,6 +141,7 @@ async def test_mcp_sleep_note_or_end_error(mock_mcp_env, monkeypatch):
     assert 'Error appending final note: Note fail' in res_note
 
     monkeypatch.setattr(mcp_server, 'note_logic', lambda *args, **kwargs: 'ok')
+    monkeypatch.setattr(mcp_server, 'perform_sleep_dreaming', lambda **kwargs: 1)
 
     def mock_end_fail(*args, **kwargs):
         raise ValueError('End fail')
@@ -748,3 +749,65 @@ def test_mcp_recall_and_metrics_and_resource(mock_mcp_env, monkeypatch):
     # Test missing node in resource
     missing_res = mcp_server.get_subgraph_context('nonexistent-node')
     assert 'not found in L2 Cognitive Map' in missing_res
+
+
+async def test_mcp_sleep_from_notes_default(mock_mcp_env, monkeypatch):
+    captured: list[dict] = []
+
+    def fake_dream(**kwargs):
+        captured.append(kwargs)
+        return 1
+
+    monkeypatch.setattr(mcp_server, 'perform_sleep_dreaming', fake_dream)
+
+    res = await mcp_server.sleep(note='Completed MCP sovereign notes verification.')
+    assert 'Dreams consolidated. 1 new memories formed' in res
+    assert captured[0]['from_notes'] is True
+    assert captured[0]['log_content'] is None
+
+
+async def test_mcp_sleep_already_consolidated_error_and_force(mock_mcp_env, monkeypatch):
+    from tur.persona import get_active_persona_id, get_persona_path
+    from tur.session import mark_session_consolidated, note_logic, start_session_logic
+
+    active_id = get_active_persona_id()
+    persona_dir = get_persona_path(active_id)
+    start_session_logic('sess-mock-1', identifier=active_id)
+    note_logic('Initial MCP note', session_id='sess-mock-1', identifier=active_id)
+    mark_session_consolidated(persona_dir, 'sess-mock-1', derived_memory_ids=['mem-existing'])
+
+    err_res = await mcp_server.sleep(session_id='sess-mock-1')
+    assert 'Error during dreaming' in err_res
+    assert 'already consolidated' in err_res
+
+    monkeypatch.setattr(mcp_server, 'perform_sleep_dreaming', lambda **kwargs: 1)
+    force_res = await mcp_server.sleep(note='Re-dream', session_id='sess-mock-1', force=True)
+    assert 'Dreams consolidated. 1 new memories formed' in force_res
+
+
+async def test_mcp_sleep_preserves_session_on_delegation_and_targets_historical_safely(mock_mcp_env, monkeypatch):
+    from tur.models import HarnessDelegationError
+
+    ended: list[str] = []
+    monkeypatch.setattr(mcp_server, 'end_session_logic', lambda sid, **kwargs: ended.append(sid) or 'ended')
+    monkeypatch.setattr(mcp_server, 'note_logic', lambda *args, **kwargs: 'ok')
+
+    mcp_server._active_session_id = 'sess-live'
+
+    def raise_delegation(**kwargs):
+        raise HarnessDelegationError('# TUR DELEGATION: prompt')
+
+    monkeypatch.setattr(mcp_server, 'perform_sleep_dreaming', raise_delegation)
+    res_del = await mcp_server.sleep(note='Pending delegation')
+    assert '# TUR DELEGATION' in res_del
+    assert ended == []
+    assert mcp_server._active_session_id == 'sess-live'
+
+    # Sleeping a DIFFERENT historical session must not clear _active_session_id
+    monkeypatch.setattr(mcp_server, 'perform_sleep_dreaming', lambda **kwargs: 1)
+    res_hist = await mcp_server.sleep(session_id='sess-old', force=True)
+    assert 'Dreams consolidated. 1 new memories formed' in res_hist
+    assert ended == ['sess-old']
+    assert mcp_server._active_session_id == 'sess-live'
+
+

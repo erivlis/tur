@@ -228,13 +228,24 @@ class TestContractExecutors:
             staged_core_memories=[{'content': 'Sovereign isolation is an absolute invariant.', 'scope': 'persona'}],
         )
 
-        counts = apply_dreaming_output(out, active_id=persona_id, session_id='sess-001')
+        derived_ids: list[str] = []
+        counts = apply_dreaming_output(
+            out,
+            active_id=persona_id,
+            session_id='sess-001',
+            derived_memory_ids=derived_ids,
+        )
         assert counts['added'] == 1
         assert counts['staged_core'] == 1
+        assert len(derived_ids) == 2
 
         manager = MemoryManager(base_dir=persona_folder)
         memories = manager.load_all()
-        assert any('Contract-driven skills' in m.content for m in memories)
+        matching = [m for m in memories if 'Contract-driven skills' in m.content]
+        assert len(matching) == 1
+        assert any(
+            link.uri == 'tur://session/sess-001' and link.relation == 'consolidated_from' for link in matching[0].links
+        )
 
     def test_format_contract_delegation(self):
         inp = PersonaForgeInput(project_name='delegation-test')

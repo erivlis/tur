@@ -1117,3 +1117,120 @@ def test_cli_ambient_manifestation_resolution(mock_workspace, monkeypatch):
     auto_who = runner.invoke(agent_app, ['agent', 'whoami', '--json'])
     assert auto_who.exit_code == 0
     assert 'agent_id' in json.loads(auto_who.stdout)
+
+
+def test_agent_sleep_sovereign_notes_default(mock_workspace, monkeypatch):
+    captured: list[dict] = []
+
+    def fake_dream(**kwargs):
+        captured.append(kwargs)
+        return 3
+
+    monkeypatch.setattr(dreaming, 'perform_sleep_dreaming', fake_dream)
+
+    runner.invoke(agent_app, ['wake'])
+    result = runner.invoke(agent_app, ['sleep', '-n', 'Implemented sovereign note dreaming'])
+    assert result.exit_code == 0
+    assert 'Dreams consolidated. 3 new memories formed.' in result.stdout
+    assert captured[0]['from_notes'] is True
+    assert captured[0]['log_content'] is None
+
+
+def test_agent_sleep_zero_notes_fails_headless(mock_workspace):
+    runner.invoke(agent_app, ['wake'])
+    result = runner.invoke(agent_app, ['sleep'])
+    assert result.exit_code == 1
+    assert 'has no notes' in result.stdout
+
+
+def test_agent_sleep_already_consolidated_rejected_and_force(mock_workspace, monkeypatch):
+    from unittest.mock import MagicMock
+
+    monkeypatch.setenv('GEMINI_API_KEY', 'fake-key')
+    mock_client = MagicMock()
+    mock_response = MagicMock()
+    mock_response.text = '{"memories": [{"type": "fact", "content": "CLI idempotency check.", "scope": "incarnation"}]}'
+    mock_client.models.generate_content.return_value = mock_response
+    from google import genai
+
+    monkeypatch.setattr(genai, 'Client', lambda api_key: mock_client)
+
+    runner.invoke(agent_app, ['wake'])
+    state_data = yaml.safe_load(Path('.tur/state.yaml').read_text(encoding='utf-8'))
+    sess_id = state_data['active_session_id']
+
+    res1 = runner.invoke(agent_app, ['sleep', '-n', 'Milestone 1', '--session-id', sess_id])
+    assert res1.exit_code == 0
+    assert 'Dreams consolidated. 1 new memories formed.' in res1.stdout
+
+    res2 = runner.invoke(agent_app, ['sleep', '--session-id', sess_id])
+    assert res2.exit_code == 1
+    assert 'SessionAlreadyConsolidatedError' in res2.stdout
+
+    res3 = runner.invoke(agent_app, ['sleep', '--session-id', sess_id, '--force'])
+    assert res3.exit_code == 0
+    assert 'Dreams consolidated. 1 new memories formed.' in res3.stdout
+
+
+def test_agent_sleep_conflicting_from_notes_and_log(mock_workspace):
+    result = runner.invoke(agent_app, ['sleep', '--from-notes', '--from-log', 'some.log'])
+    assert result.exit_code == 1
+    assert 'Cannot combine --from-notes' in result.stdout
+
+
+def test_agent_sleep_disambiguates_persona_and_validates_missing_log(mock_workspace, monkeypatch):
+    captured: list[dict] = []
+
+    def fake_dream(**kwargs):
+        captured.append(kwargs)
+        return 1
+
+    monkeypatch.setattr(dreaming, 'perform_sleep_dreaming', fake_dream)
+    runner.invoke(agent_app, ['wake'])
+
+    # Missing --from-log must fail BEFORE appending -n note
+    state_data = yaml.safe_load(Path('.tur/state.yaml').read_text(encoding='utf-8'))
+    sess_id = state_data['active_session_id']
+    miss_res = runner.invoke(agent_app, ['sleep', '--from-log', 'does_not_exist.log', '-n', 'Should not append'])
+    assert miss_res.exit_code == 1
+    assert 'Chat log file not found' in miss_res.stdout
+    notes = session.read_notes_logic(sess_id)
+    assert all('Should not append' not in n['content'] for n in notes)
+
+    # Single positional persona name 'Ariel' disambiguates cleanly to note-based dreaming
+    res = runner.invoke(agent_app, ['sleep', 'Ariel', '-n', 'Completed persona sleep'])
+    assert res.exit_code == 0
+    assert captured[0]['from_notes'] is True
+    assert captured[0]['active_id'] == '7544202e-92f5-40ce-adfb-e4b0eae6c262'
+
+
+def test_agent_sleep_rotates_after_ending_exact_horizon(mock_workspace):
+    persona_id = '7544202e-92f5-40ce-adfb-e4b0eae6c262'
+    p_dir = persona.get_persona_path(persona_id)
+
+    for i in range(20):
+        sid = f'sess-horizon-{i:02d}'
+        session.start_session_logic(sid, identifier=persona_id)
+        session.note_logic(f'Note {i}', session_id=sid, identifier=persona_id)
+        session.end_session_logic(sid, identifier=persona_id)
+        session.mark_session_consolidated(p_dir, sid, derived_memory_ids=[f'm-{i}'])
+
+    # Start the 21st session and sleep via --commit -> ending happens before rotation, leaving exactly 20 primary!
+    session.start_session_logic('sess-horizon-20', identifier=persona_id)
+    payload = '{"added_memories": [{"type": "fact", "scope": "incarnation", "content": "Horizon check."}]}'
+    res = runner.invoke(agent_app, ['sleep', '--session-id', 'sess-horizon-20', '--commit', payload])
+    assert res.exit_code == 0
+
+    primary_dir = session.get_local_persona_dir(p_dir) / 'sessions'
+    archive_dir = session.get_session_archive_dir(p_dir)
+    assert len(list(primary_dir.glob('*.yaml'))) == 20
+    assert len(list(archive_dir.glob('*.yaml'))) == 1
+
+
+def test_agent_learn_json_supports_added_memories(mock_workspace):
+    payload = '{"added_memories": [{"type": "fact", "scope": "incarnation", "content": "Added memories support."}]}'
+    res = runner.invoke(agent_app, ['learn', '--json', payload])
+    assert res.exit_code == 0
+    assert 'Committed 1 memories' in res.stdout
+
+
