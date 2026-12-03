@@ -23,6 +23,7 @@ APP_NAME = 'tur'
 APP_AUTHOR: Literal[False] = False  # Suppress Windows publisher folder duplication (AppData/Local/tur vs tur/tur)
 PERSONAS_FILENAME = 'personas.yaml'
 PERSONA_FILENAME = 'persona.yaml'
+BACKUPS_DIRNAME = 'backups'
 
 # Module-level PlatformDirs instance avoiding per-call object allocations
 _PLATFORM_DIRS = PlatformDirs(
@@ -115,6 +116,16 @@ def resolve_models_dir(model_name: str | None = None) -> Path:
     if model_name:
         return (base / model_name).resolve()
     return base.resolve()
+
+
+def resolve_backups_dir(store_dir: Path | None = None) -> Path:
+    """Resolve directory for pre-migration storage snapshots.
+
+    When *store_dir* is provided, returns ``store_dir / 'backups'``.
+    Otherwise returns ``resolve_data_dir() / 'backups'`` (~/.tur/backups).
+    """
+    base = store_dir.resolve() if store_dir is not None else resolve_data_dir()
+    return (base / BACKUPS_DIRNAME).resolve()
 
 
 def get_global_tur_dir() -> Path:

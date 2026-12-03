@@ -1,10 +1,14 @@
 import hashlib
 from datetime import datetime
 from enum import StrEnum
+from pathlib import Path
 from typing import Any
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+CURRENT_STORAGE_SCHEMA_VERSION: int = 1
+MIN_SUPPORTED_STORAGE_SCHEMA_VERSION: int = 1
 
 
 class Principle(BaseModel):
@@ -194,6 +198,13 @@ class Memory(BaseModel):
     embedding_model: str | None = Field(default=None, description='Name/version of model that generated embedding')
     embedding_vector: list[float] | None = Field(default=None, description='Dense semantic embedding vector')
 
+    # Storage Schema Versioning (EP-0125)
+    schema_version: int = Field(
+        default=CURRENT_STORAGE_SCHEMA_VERSION,
+        ge=1,
+        description='OKF document schema version.',
+    )
+
     @model_validator(mode='before')
     @classmethod
     def sanitize_memory_content(cls, data: Any) -> Any:  # type: ignore[operator]
@@ -323,6 +334,11 @@ class PersonaIndex(BaseModel):
     The root model for the persona index file (personas.yaml).
     """
 
+    storage_schema_version: int = Field(
+        default=CURRENT_STORAGE_SCHEMA_VERSION,
+        ge=1,
+        description='Storage bank schema version.',
+    )
     personas: list[PersonaIndexEntry] = Field(default_factory=list, description='A list of all available personas.')
 
 
@@ -373,6 +389,11 @@ class SystemState(BaseModel):
     Tracks active workspace assignments.
     """
 
+    storage_schema_version: int = Field(
+        default=CURRENT_STORAGE_SCHEMA_VERSION,
+        ge=1,
+        description='Storage bank schema version.',
+    )
     active_persona_id: UUID | None = Field(default=None, description='The UUID of the active persona.')
     active_session_id: str | None = Field(default=None, description='The currently active session ID.')
 
@@ -456,6 +477,40 @@ class SessionAlreadyConsolidatedError(ValueError):
         self.session_id = session_id
         self.consolidated_at = consolidated_at
         self.memory_count = memory_count
+
+
+class StorageMigrationRequiredError(RuntimeError):
+    """
+    Raised when a storage bank's schema version is incompatible with the running version of Tur.
+    Runtime commands never silently mutate storage; operators must run `tur-adm migrate`.
+    """
+
+    def __init__(
+        self,
+        store_path: Path | str,
+        current_version: int,
+        required_version: int = CURRENT_STORAGE_SCHEMA_VERSION,
+        reason: str | None = None,
+    ):
+        self.store_path = Path(store_path)
+        self.current_version = current_version
+        self.required_version = required_version
+        if reason:
+            msg = reason
+        elif current_version > required_version:
+            msg = (
+                f"Storage bank at '{self.store_path}' uses schema version {current_version}, "
+                f'which is newer than supported version {required_version}. Upgrade Tur to read this store.'
+            )
+        else:
+            msg = (
+                f"Storage bank at '{self.store_path}' uses schema version {current_version}, "
+                f'which requires migration to version {required_version}. Run `tur-adm migrate` to upgrade.'
+            )
+        super().__init__(msg)
+
+
+StorageMigrationRequired = StorageMigrationRequiredError
 
 
 class Signal(BaseModel):

@@ -6,7 +6,7 @@ import sys
 import tarfile
 import tempfile
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 from uuid import UUID
 
 import typer
@@ -44,6 +44,7 @@ from tur.paths import (
     PERSONA_FILENAME,
     PERSONAS_FILENAME,
     get_global_tur_dir,
+    resolve_backups_dir,
     resolve_models_dir,
     resolve_personas_base_dir,
     resolve_workspace_dir,
@@ -84,6 +85,7 @@ session_app = typer.Typer(help='Start, end, inspect, and prune session state and
 message_app = typer.Typer(help='Inspect inter-agent messages and Lamport Vector Clocks.')
 model_app = typer.Typer(help='Manage ONNX embedding models and tokenizers.')
 contract_app = typer.Typer(help='Inspect and validate cognitive skill contracts.')
+backups_app = typer.Typer(help='List and prune pre-migration storage snapshots.')
 
 app.add_typer(persona_app, name='persona')
 app.add_typer(memory_app, name='memory')
@@ -91,6 +93,7 @@ app.add_typer(session_app, name='session')
 app.add_typer(message_app, name='message')
 app.add_typer(model_app, name='model')
 app.add_typer(contract_app, name='contract')
+app.add_typer(backups_app, name='backups')
 
 
 
@@ -1148,6 +1151,8 @@ def message_inspect(
 
 
 def _resolve_target_stores(scope: str, global_only: bool, local_only: bool) -> list[tuple[str, Path]]:
+    if global_only and local_only:
+        raise ValueError('Cannot specify both --global and --local.')
     if global_only:
         target_scopes = ['global']
     elif local_only:
@@ -1203,13 +1208,21 @@ def _collect_hygiene_items(
             if tmp_file.is_file():
                 dangling_files.append((store_label, tmp_file))
 
+        from tur.migrations.runner import TRANSIENT_PREFIXES
+
+        for entry in base_dir.iterdir():
+            if entry.is_dir() and entry.name.startswith(TRANSIENT_PREFIXES):
+                orphaned_dirs.append((store_label, entry))
+
     return orphaned_dirs, dangling_files, retained_personas
 
 
 def _execute_hygiene_removals(orphaned_dirs: list[tuple[str, Path]], dangling_files: list[tuple[str, Path]]) -> None:
+    from tur.migrations.runner import _rmtree_force
+
     for _, p in orphaned_dirs:
         if p.exists() and p.is_dir():
-            shutil.rmtree(p)
+            _rmtree_force(p)
             console.print(f'[green]Removed orphaned directory:[/green] {p}')
 
     for _, p in dangling_files:
@@ -1238,17 +1251,36 @@ def _verify_retained_stores(retained_personas: list[Path]) -> int:
 @app.command('clean')
 @require_human
 def clean(
-    dry_run: bool = typer.Option(False, '--dry-run', help='Display what would be cleaned without modifying files.'),
-    scope: str = typer.Option('all', '--scope', help='Storage scope to clean: all, global, or local.'),
-    global_only: bool = typer.Option(False, '--global', help='Clean global storage only.'),
-    local_only: bool = typer.Option(False, '--local', help='Clean local storage only.'),
-    yes: bool = typer.Option(False, '-y', '--yes', help='Bypass confirmation prompt.'),
+    dry_run: Annotated[
+        bool, typer.Option('--dry-run', help='Display what would be cleaned without modifying files.')
+    ] = False,
+    scope: Annotated[str, typer.Option('--scope', help='Storage scope to clean: all, global, or local.')] = 'all',
+    global_only: Annotated[bool, typer.Option('--global', help='Clean global storage only.')] = False,
+    local_only: Annotated[bool, typer.Option('--local', help='Clean local storage only.')] = False,
+    keep_snapshots: Annotated[
+        int | None,
+        typer.Option('--keep-snapshots', min=0, help='Prune old migration snapshots keeping the newest N per store.'),
+    ] = None,
+    yes: Annotated[bool, typer.Option('-y', '--yes', help='Bypass confirmation prompt.')] = False,
 ) -> None:
     """
-    Storage bank hygiene: prune unindexed/orphaned persona directories and dangling temp files.
+    Storage bank hygiene: prune unindexed/orphaned persona directories, dangling staging/temp files,
+    and optionally old migration snapshots.
     """
-    stores = _resolve_target_stores(scope, global_only, local_only)
+    from tur.migrations.runner import prune_snapshots
+
+    try:
+        stores = _resolve_target_stores(scope, global_only, local_only)
+    except ValueError as e:
+        handle_cli_error(e, 'Invalid cleanup scope')
+        return
     orphaned_dirs, dangling_files, retained_personas = _collect_hygiene_items(stores)
+    stale_snapshots: list[tuple[str, Path]] = []
+    if keep_snapshots is not None:
+        for s_lbl, store_dir in stores:
+            b_dir = resolve_backups_dir(store_dir)
+            for snap_path in prune_snapshots(b_dir, keep=keep_snapshots, dry_run=True):
+                stale_snapshots.append((s_lbl, snap_path))
 
     table = Table(title='Storage Bank Hygiene Audit', box=box.ROUNDED)
     table.add_column('Scope', style='cyan')
@@ -1256,18 +1288,20 @@ def clean(
     table.add_column('Path', style='white')
 
     for s_lbl, p in orphaned_dirs:
-        table.add_row(s_lbl, 'Orphaned Persona Dir', str(p))
+        table.add_row(s_lbl, 'Orphaned/Staging Dir', str(p))
     for s_lbl, p in dangling_files:
         table.add_row(s_lbl, 'Dangling Temp File', str(p))
+    for s_lbl, p in stale_snapshots:
+        table.add_row(s_lbl, 'Old Migration Snapshot', str(p))
 
-    if not orphaned_dirs and not dangling_files:
+    if not orphaned_dirs and not dangling_files and not stale_snapshots:
         console.print('[bold green]Storage banks are clean. No orphaned or dangling artifacts found.[/bold green]')
     else:
         console.print(table)
         if dry_run:
             console.print(
                 f'[bold cyan]Dry run completed.[/bold cyan] {len(orphaned_dirs)} orphaned dirs, '
-                f'{len(dangling_files)} dangling files identified.'
+                f'{len(dangling_files)} dangling files, {len(stale_snapshots)} old snapshots identified.'
             )
             return
 
@@ -1276,6 +1310,11 @@ def clean(
             return
 
         _execute_hygiene_removals(orphaned_dirs, dangling_files)
+        if keep_snapshots is not None and stale_snapshots:
+            for _s_lbl, store_dir in stores:
+                removed = prune_snapshots(resolve_backups_dir(store_dir), keep=keep_snapshots, dry_run=False)
+                for snap_path in removed:
+                    console.print(f'[green]Pruned old snapshot:[/green] {snap_path}')
         console.print('[bold green]Hygiene cleanup completed.[/bold green]')
 
     failures = _verify_retained_stores(retained_personas)
@@ -1606,9 +1645,357 @@ def contract_validate(
     console.print(f'[bold green]All {success_count} record(s) successfully validated.[/bold green]')
 
 
+# -----------------------------------------------------------------------------
+# STORAGE MIGRATION & BACKUP COMMANDS (EP-0125)
+# -----------------------------------------------------------------------------
+
+
+def _resolve_migration_stores(global_only: bool, local_only: bool) -> list[tuple[str, Path]]:
+    """Resolve existing storage bank directories for migrate/backups operations."""
+    if global_only and local_only:
+        raise ValueError('Cannot specify both --global and --local.')
+    candidates = _resolve_target_stores('all', global_only, local_only)
+    return [(label, path) for label, path in candidates if path.exists() and path.is_dir()]
+
+
+def _format_size_bytes(size_bytes: int) -> str:
+    if size_bytes < 1024:
+        return f'{size_bytes} B'
+    if size_bytes < 1024 * 1024:
+        return f'{size_bytes / 1024:.1f} KB'
+    return f'{size_bytes / (1024 * 1024):.2f} MB'
+
+
+@app.command('migrate')
+@require_human
+def migrate_storage(
+    dry_run: Annotated[
+        bool, typer.Option('--dry-run', help='Run Stage 1 pre-flight audit and preview plan without modifying disk.')
+    ] = False,
+    target: Annotated[
+        int | None, typer.Option('--target', min=1, help='Target storage schema version.')
+    ] = None,
+    global_only: Annotated[
+        bool, typer.Option('--global', help='Migrate global Traveler storage (~/.tur) only.')
+    ] = False,
+    local_only: Annotated[
+        bool, typer.Option('--local', help='Migrate local workspace Terrain storage (.tur) only.')
+    ] = False,
+    compress: Annotated[
+        bool | None, typer.Option('--compress/--no-compress', help='Compress pre-migration snapshot with gzip.')
+    ] = None,
+    yes: Annotated[bool, typer.Option('-y', '--yes', help='Bypass confirmation prompt.')] = False,
+) -> None:
+    """Run the 5-stage atomic storage schema migration lifecycle (EP-0125)."""
+    from tur.migrations import MigrationRunner
+
+    try:
+        stores = _resolve_migration_stores(global_only, local_only)
+        if not stores:
+            console.print('[yellow]No storage banks found to migrate.[/yellow]')
+            return
+
+        plans: list[tuple[str, MigrationRunner, Any]] = []
+        table = Table(title='Storage Migration Pre-Flight Audit', box=box.ROUNDED)
+        table.add_column('Scope', style='cyan')
+        table.add_column('Store Path', style='white')
+        table.add_column('Current', style='yellow')
+        table.add_column('Target', style='green')
+        table.add_column('Files', style='dim')
+        table.add_column('Status')
+
+        has_errors = False
+        pending_runs: list[tuple[str, MigrationRunner]] = []
+        for label, store_dir in stores:
+            runner = MigrationRunner(store_dir)
+            plan = runner.preflight_audit(target_version=target)
+            plans.append((label, runner, plan))
+            if plan.preflight_errors:
+                has_errors = True
+                status_text = f'[red]Audit failed ({len(plan.preflight_errors)} error(s))[/red]'
+            elif plan.needs_migration:
+                pending_runs.append((label, runner))
+                status_text = f'[yellow]{len(plan.steps)} step(s) pending[/yellow]'
+            else:
+                status_text = '[green]Up to date[/green]'
+
+            table.add_row(
+                label,
+                str(store_dir),
+                f'v{plan.current_version}',
+                f'v{plan.target_version}',
+                str(plan.file_count),
+                status_text,
+            )
+
+        console.print(table)
+        for label, _runner, plan in plans:
+            if plan.steps:
+                console.print(f'[bold cyan]\\[{label}] Planned migration steps:[/bold cyan]')
+                for step in plan.steps:
+                    desc = f' — {step["description"]}' if step.get('description') else ''
+                    console.print(f'  • v{step["source_version"]} -> v{step["target_version"]}: {step["name"]}{desc}')
+
+        if has_errors:
+            for label, _runner, plan in plans:
+                for err in plan.preflight_errors:
+                    console.print(f'[red]\\[{label}] {err}[/red]')
+            raise typer.Exit(code=1)  # noqa: TRY301
+
+        if not pending_runs:
+            console.print('[bold green]All storage banks are already at the target schema version.[/bold green]')
+            return
+
+        if dry_run:
+            console.print('[bold cyan]Dry run completed.[/bold cyan] No files were modified.')
+            return
+
+        if not yes and not typer.confirm(f'Proceed with atomic migration of {len(pending_runs)} storage bank(s)?'):
+            console.print('Migration cancelled.')
+            return
+
+        for label, runner in pending_runs:
+            result = runner.migrate(target_version=target, dry_run=False, compress_snapshot=compress)
+            console.print(
+                f'[bold green]\\[{label}] Migrated v{result.previous_version} -> v{result.new_version}[/bold green] '
+                f'({result.verified_files} file(s) verified)'
+            )
+            if result.snapshot_path:
+                console.print(f'  Snapshot saved: [cyan]{result.snapshot_path}[/cyan]')
+    except (typer.Exit, SystemExit):
+        raise
+    except Exception as e:
+        handle_cli_error(e, 'Storage migration failed')
+
+
+def _select_rollback_target(
+    stores: list[tuple[str, Path]],
+    snapshot: str | None,
+) -> tuple[str, Path, Path, Path]:
+    """Resolve ``(label, store_dir, backup_dir, snapshot_path)`` unambiguously across candidate stores."""
+    from tur.migrations import list_snapshots, resolve_snapshot
+
+    if len(stores) == 1:
+        label, store_dir = stores[0]
+        backup_dir = resolve_backups_dir(store_dir)
+        return label, store_dir, backup_dir, resolve_snapshot(backup_dir, snapshot)
+
+    if snapshot is not None:
+        candidate = Path(snapshot)
+        if candidate.exists() and candidate.is_file():
+            resolved_cand = candidate.resolve()
+            owners: list[tuple[str, Path, Path]] = []
+            for label, store_dir in stores:
+                b_dir = resolve_backups_dir(store_dir)
+                try:
+                    resolved_cand.relative_to(b_dir)
+                    owners.append((label, store_dir, b_dir))
+                except ValueError:
+                    continue
+            if len(owners) == 1:
+                label, store_dir, b_dir = owners[0]
+                return label, store_dir, b_dir, resolved_cand
+            raise ValueError(
+                'Multiple storage banks exist; specify --global or --local '
+                'when restoring from an external snapshot path.'
+            )
+
+        matches: list[tuple[str, Path, Path, Path]] = []
+        for label, store_dir in stores:
+            b_dir = resolve_backups_dir(store_dir)
+            with contextlib.suppress(FileNotFoundError):
+                snap_path = resolve_snapshot(b_dir, snapshot)
+                matches.append((label, store_dir, b_dir, snap_path))
+        if len(matches) == 1:
+            return matches[0]
+        if len(matches) > 1:
+            raise ValueError(
+                f"Snapshot '{snapshot}' matches multiple storage banks; specify --global or --local."
+            )
+        raise FileNotFoundError(f"Snapshot '{snapshot}' not found in global or local backup directories.")
+
+    stores_with_snaps = [
+        (label, store_dir, resolve_backups_dir(store_dir), list_snapshots(resolve_backups_dir(store_dir)))
+        for label, store_dir in stores
+    ]
+    non_empty = [(lbl, sd, bd, snaps) for lbl, sd, bd, snaps in stores_with_snaps if snaps]
+    if not non_empty:
+        raise FileNotFoundError('No migration snapshots found in global or local storage banks.')
+    if len(non_empty) > 1:
+        raise ValueError(
+            'Both global and local storage banks have migration snapshots; specify --global or --local to rollback.'
+        )
+    label, store_dir, b_dir, snaps = non_empty[0]
+    return label, store_dir, b_dir, snaps[0].path
+
+
+@app.command('rollback')
+@require_human
+def rollback_storage(
+    snapshot: Annotated[
+        str | None,
+        typer.Option('--snapshot', help='Snapshot path, filename, or ID prefix (defaults to latest).'),
+    ] = None,
+    global_only: Annotated[
+        bool, typer.Option('--global', help='Rollback global Traveler storage (~/.tur).')
+    ] = False,
+    local_only: Annotated[
+        bool, typer.Option('--local', help='Rollback local workspace Terrain storage (.tur).')
+    ] = False,
+    yes: Annotated[bool, typer.Option('-y', '--yes', help='Bypass confirmation prompt.')] = False,
+) -> None:
+    """Restore a storage bank atomically from a verified pre-migration snapshot."""
+    from tur.migrations import MigrationRunner
+
+    try:
+        stores = _resolve_migration_stores(global_only, local_only)
+        if not stores:
+            console.print('[yellow]No storage bank found to rollback.[/yellow]')
+            raise typer.Exit(code=1)  # noqa: TRY301
+
+        selected_label, selected_store, backup_dir, resolved_snap = _select_rollback_target(stores, snapshot)
+
+        if not yes and not typer.confirm(
+            f"Restore [{selected_label}] storage bank '{selected_store}' from snapshot '{resolved_snap.name}'?"
+        ):
+            console.print('Rollback cancelled.')
+            return
+
+        runner = MigrationRunner(selected_store, backup_dir=backup_dir)
+        result = runner.rollback(snapshot_ref=str(resolved_snap))
+        console.print(
+            f'[bold green]\\[{selected_label}] Restored storage bank to schema v{result.restored_version}[/bold green] '
+            f'from [cyan]{result.snapshot_path.name}[/cyan] ({result.verified_files} file(s) verified).'
+        )
+    except (typer.Exit, SystemExit):
+        raise
+    except Exception as e:
+        handle_cli_error(e, 'Storage rollback failed')
+
+
+@backups_app.command('list')
+@require_human
+def backups_list(
+    global_only: Annotated[
+        bool, typer.Option('--global', help='List snapshots from global Traveler storage (~/.tur) only.')
+    ] = False,
+    local_only: Annotated[
+        bool, typer.Option('--local', help='List snapshots from local workspace Terrain storage (.tur) only.')
+    ] = False,
+    json_output: Annotated[bool, typer.Option('--json', '-j', help='Output snapshots as JSON.')] = False,
+) -> None:
+    """List available pre-migration storage snapshots."""
+    from tur.migrations import list_snapshots
+
+    try:
+        stores = _resolve_migration_stores(global_only, local_only)
+        rows: list[tuple[str, Any]] = []
+        for label, store_dir in stores:
+            for snap in list_snapshots(resolve_backups_dir(store_dir)):
+                rows.append((label, snap))
+
+        if json_output:
+            payload = [
+                {
+                    'scope': label,
+                    'snapshot_id': snap.snapshot_id,
+                    'schema_version': snap.schema_version,
+                    'created_at': snap.created_at.isoformat(),
+                    'size_bytes': snap.size_bytes,
+                    'compressed': snap.compressed,
+                    'path': str(snap.path),
+                }
+                for label, snap in rows
+            ]
+            print(json.dumps(payload, indent=2))
+            return
+
+        if not rows:
+            console.print('[yellow]No migration snapshots found.[/yellow]')
+            return
+
+        table = Table(title='Storage Migration Snapshots', box=box.ROUNDED)
+        table.add_column('Scope', style='cyan')
+        table.add_column('Snapshot ID', style='bold white')
+        table.add_column('Schema', style='yellow')
+        table.add_column('Created (UTC)', style='dim')
+        table.add_column('Size', style='green')
+        table.add_column('Path')
+
+        for label, snap in rows:
+            table.add_row(
+                label,
+                snap.snapshot_id,
+                f'v{snap.schema_version}' if snap.schema_version is not None else '-',
+                snap.created_at.strftime('%Y-%m-%d %H:%M:%S'),
+                _format_size_bytes(snap.size_bytes),
+                str(snap.path),
+            )
+        console.print(table)
+    except Exception as e:
+        handle_cli_error(e, 'Error listing snapshots')
+
+
+@backups_app.command('prune')
+@require_human
+def backups_prune(
+    keep: Annotated[int, typer.Option('--keep', min=0, help='Number of newest snapshots to retain per store.')] = 5,
+    global_only: Annotated[
+        bool, typer.Option('--global', help='Prune snapshots in global storage (~/.tur) only.')
+    ] = False,
+    local_only: Annotated[
+        bool, typer.Option('--local', help='Prune snapshots in local workspace storage (.tur) only.')
+    ] = False,
+    dry_run: Annotated[
+        bool, typer.Option('--dry-run', help='Preview snapshots to delete without modifying disk.')
+    ] = False,
+    yes: Annotated[bool, typer.Option('-y', '--yes', help='Bypass confirmation prompt.')] = False,
+) -> None:
+    """Prune older migration snapshots while retaining the newest N per storage bank."""
+    from tur.migrations import prune_snapshots
+
+    try:
+        stores = _resolve_migration_stores(global_only, local_only)
+        candidates: list[tuple[str, Path, list[Path]]] = []
+        total_to_delete = 0
+        for label, store_dir in stores:
+            b_dir = resolve_backups_dir(store_dir)
+            stale = prune_snapshots(b_dir, keep=keep, dry_run=True)
+            if stale:
+                candidates.append((label, b_dir, stale))
+                total_to_delete += len(stale)
+
+        if total_to_delete == 0:
+            console.print(f'[green]No snapshots exceed retention limit (keep={keep}).[/green]')
+            return
+
+        table = Table(title=f'Snapshot Prune Candidates (keep={keep})', box=box.ROUNDED)
+        table.add_column('Scope', style='cyan')
+        table.add_column('Snapshot Path', style='white')
+        for label, _b_dir, stale in candidates:
+            for snap_path in stale:
+                table.add_row(label, str(snap_path))
+        console.print(table)
+
+        if dry_run:
+            console.print(f'[bold cyan]Dry run:[/bold cyan] {total_to_delete} snapshot(s) would be deleted.')
+            return
+
+        if not yes and not typer.confirm(f'Delete {total_to_delete} old migration snapshot(s)?'):
+            console.print('Pruning cancelled.')
+            return
+
+        deleted = 0
+        for _label, b_dir, _stale in candidates:
+            removed = prune_snapshots(b_dir, keep=keep, dry_run=False)
+            deleted += len(removed)
+        console.print(f'[bold green]Deleted {deleted} old migration snapshot(s).[/bold green]')
+    except Exception as e:
+        handle_cli_error(e, 'Error pruning snapshots')
+
+
 def main():
     app()
-
 
 
 if __name__ == '__main__':

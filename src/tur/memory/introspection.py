@@ -806,7 +806,11 @@ def load_l2_graph_from_okf(persona_dir: Path) -> nx.DiGraph | None:
                 if len(lines) > 2 and lines[0].strip() == '# Details':
                     content_str = '\n'.join(lines[2:]).strip()
 
+            raw_sv = data.get('schema_version', 1)
+            is_valid_sv = isinstance(raw_sv, int) and not isinstance(raw_sv, bool) and raw_sv >= 1
+            schema_version_val = raw_sv if is_valid_sv else 1
             attrs = {
+                'schema_version': schema_version_val,
                 'type': data.get('node_type', 'Concept'),
                 'content': content_str,
                 'pinned': bool(data.get('pinned', False)),
@@ -918,7 +922,10 @@ def save_l2_graph_to_okf(graph: nx.DiGraph, persona_dir: Path):
                 }
             )
 
+        from tur.models import CURRENT_STORAGE_SCHEMA_VERSION
+
         frontmatter = {
+            'schema_version': int(node_data.get('schema_version', CURRENT_STORAGE_SCHEMA_VERSION)),
             'type': 'L2 Concept',
             'title': node.replace('-', ' ').title(),
             'description': node_data.get('content', '').splitlines()[0][:100] if node_data.get('content') else '',

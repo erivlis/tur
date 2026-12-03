@@ -114,6 +114,19 @@ def save_constitution(persona_dir: Path, persona: Persona) -> Path:
     return constitution_path
 
 
+def _ensure_active_stores_compatible(base_dir: Path) -> None:
+    """Enforce read-only schema compatibility on both Traveler and Terrain stores when present."""
+    from tur.migrations.base import ensure_storage_compatible
+
+    if base_dir.exists():
+        ensure_storage_compatible(base_dir)
+    ws = resolve_workspace_dir()
+    if ws is not None:
+        local_tur = ws / '.tur'
+        if local_tur.exists() and local_tur.resolve() != base_dir.resolve():
+            ensure_storage_compatible(local_tur)
+
+
 def get_active_persona_id(identifier: str | None = None) -> str:
     """
     Resolves the active persona ID (UUID string).
@@ -125,6 +138,7 @@ def get_active_persona_id(identifier: str | None = None) -> str:
       - If multiple personas exist, an error is raised directing the user/agent.
     """
     base_dir = resolve_personas_base_dir()
+    _ensure_active_stores_compatible(base_dir)
     index_path = base_dir / 'personas.yaml'
     index = None
     if index_path.exists():
@@ -174,6 +188,7 @@ def get_persona_path(identifier: str) -> Path:
     Resolves a persona identifier (UUID or name) to its directory path.
     """
     base_dir = resolve_personas_base_dir()
+    _ensure_active_stores_compatible(base_dir)
     index_path = base_dir / 'personas.yaml'
 
     if not index_path.exists():

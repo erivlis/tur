@@ -118,6 +118,7 @@ class MemoryManager:
 
         # Format as OKF Markdown with YAML frontmatter
         frontmatter: dict[str, Any] = {
+            'schema_version': memory.schema_version,
             'type': 'L1 Memory',
             'title': f'Memory {memory.id[:8]}',
             'description': desc,
@@ -521,7 +522,15 @@ class MemoryManager:
                 results.append((mem, str(st), reason or ''))
         return results
 
-    def _verify_file_integrity(self, file_path: Path) -> str | None:
+    @staticmethod
+    def _parse_okf_schema_version(data: dict[str, Any]) -> int:
+        raw = data.get('schema_version', 1)
+        if isinstance(raw, bool) or not isinstance(raw, int) or raw < 1:
+            raise ValueError(f'Invalid schema_version: {raw!r}')
+        return raw
+
+    @staticmethod
+    def _verify_file_integrity(file_path: Path) -> str | None:
         try:
             with open(file_path, encoding='utf-8') as f:
                 content = f.read()
@@ -544,6 +553,8 @@ class MemoryManager:
 
             if not stored_id:
                 return 'Missing ID/hash in file'
+
+            schema_version_val = MemoryManager._parse_okf_schema_version(data)
 
             expected_suffix = f'_{stored_id}.md' if file_path.suffix == '.md' else f'_{stored_id}.yaml'
             if not file_path.name.endswith(expected_suffix):
@@ -603,6 +614,7 @@ class MemoryManager:
                     decay=decay_obj,
                     embedding_model=data.get('embedding_model'),
                     embedding_vector=data.get('embedding_vector'),
+                    schema_version=schema_version_val,
                 )
             else:
                 test_data = data.copy()
@@ -702,6 +714,7 @@ class MemoryManager:
 
                 embedding_model_val = data.get('embedding_model')
                 embedding_vector_val = data.get('embedding_vector')
+                schema_version_val = MemoryManager._parse_okf_schema_version(data)
 
                 return Memory(
                     id=data.get('hash', ''),
@@ -724,6 +737,7 @@ class MemoryManager:
                     redaction_reason=redaction_reason_val,
                     embedding_model=embedding_model_val,
                     embedding_vector=embedding_vector_val,
+                    schema_version=schema_version_val,
                 )
 
             # Legacy YAML file load fallback

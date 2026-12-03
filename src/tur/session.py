@@ -343,8 +343,12 @@ def mark_session_consolidated(
 
 def load_system_state(workspace_dir: Path | None = None) -> SystemState:
     """Load SystemState from .tur/state.yaml or return a default empty SystemState."""
+    from tur.migrations.base import ensure_storage_compatible
+
     ws = workspace_dir or resolve_workspace_dir()
     state_path = (ws / '.tur' / STATE_FILENAME) if ws is not None else Path(f'.tur/{STATE_FILENAME}')
+    if state_path.parent.exists():
+        ensure_storage_compatible(state_path.parent)
     if state_path.exists():
         with contextlib.suppress(Exception), open(state_path, encoding='utf-8') as f:
             data = yaml_safe_load(f)
