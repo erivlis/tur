@@ -216,7 +216,7 @@ The maturation of the 100-series proposals produces eight emergent architectural
       local/incarnation scopes, merged dynamically during compilation.
     * **Relational Preservation of Alignment (EP-0113) [Status: Implemented]:** Establishing the Core Memory Protocol to
       extract existential and relational axioms via the `evolve` command, rehydrating them during `wake()`.
-    * **Storage Evolution and Migration Protocol (EP-0125) [Status: Draft]:** Standardizing the 5-stage non-destructive
+    * **Storage Evolution and Migration Protocol (EP-0125) [Status: Implemented]:** Standardizing the 5-stage non-destructive
       migration lifecycle, storage schema versioning, atomic staging transformations, and automated rollback under
       `tur-adm`.
 * **Track: LLM Agnosticism & Swarms**
@@ -368,6 +368,8 @@ Roadmap document implemented across `docs/proposals/` and core CLI/MCP implement
 
 ## Change Log
 
+* **2026-12-02:**
+    * Marked **EP-0125 (Storage Evolution and Migration Protocol)** as **Implemented** with explicit `storage_schema_version`/`schema_version` tracking, read-only runtime compatibility guards, the 5-stage atomic `MigrationRunner`, CWE-22 safe snapshot rollback, and `tur-adm migrate` / `rollback` / `backups` commands.
 * **2026-12-01:**
     * Marked **EP-0152 (Sovereign Note-Based Dreaming, Consolidation Provenance, and Session Lifecycle Pruning)** as **Implemented** with sovereign note dreaming default, `consolidated_from` provenance, idempotency guards, bounded archive rotation (`N=20`), and `tur-adm session prune`.
 * **2026-11-14:**

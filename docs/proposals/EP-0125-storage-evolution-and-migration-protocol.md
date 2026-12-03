@@ -2,7 +2,7 @@
 title: "EP-0125: Storage Evolution and Migration Protocol"
 description: "Establishes an atomic, non-destructive migration lifecycle and verification standard for evolving Tur storage schemas with zero data corruption."
 icon: lucide/database-backup
-status: draft
+status: implemented
 ---
 
 # EP-0125: Storage Evolution and Migration Protocol
@@ -14,10 +14,10 @@ status: draft
 | **Author**   | Ariel (Persona v5.4.0) & The Architect                 |
 | **Sponsor**  | Core Maintainers                                       |
 | **Delegate** | Gottfried Leibniz (Determinism) & The Maharal (Safety) |
-| **Status**   | Draft                                                  |
+| **Status**   | Implemented                                            |
 | **Type**     | Standards Track                                        |
 | **Created**  | 2026-08-21                                             |
-| **Updated**  | 2026-08-21                                             |
+| **Updated**  | 2026-12-02                                             |
 | **Requires** | EP-0106, EP-0114, EP-0120                              |
 
 ## Abstract
@@ -104,22 +104,22 @@ All persistent schema transformations must execute through the 5-stage migration
 flowchart TD
     Start[tur-adm migrate] --> S1[Stage 1: Pre-Flight Audit & Dry-Run]
     S1 --> S2[Stage 2: Atomic Tarball Snapshot .tur/backups/]
-S2 --> S3[Stage 3: Out-of-Place Staging Transformation]
-S3 --> S4[Stage 4: Semantic & Merkle Integrity Validation]
-S4 -- Validation Passes --> S5[Stage 5: Atomic Swap & Version Bump]
-S4 -- Validation Fails --> Rollback[Automated Rollback & Quarantine]
+    S2 --> S3[Stage 3: Out-of-Place Staging Transformation]
+    S3 --> S4[Stage 4: Semantic & Merkle Integrity Validation]
+    S4 -- Validation Passes --> S5[Stage 5: Atomic Swap & Version Bump]
+    S4 -- Validation Fails --> Rollback[Automated Rollback & Quarantine]
 ```
 
 #### Stage 1: Pre-Flight Audit & Dry-Run
 
 - Audits active persona directory structure.
 - Verifies that all existing files pass current integrity checks.
-- Computes migration plan and presents diffs to the user.
+- Computes migration plan and presents planned steps to the user.
 
 #### Stage 2: Atomic Pre-Migration Snapshot
 
-- Creates an uncompressed snapshot archive:
-  `~/.tur/backups/snapshot-v{current}-{timestamp}.tar`
+- Creates a snapshot archive:
+  `~/.tur/backups/snapshot-v{current}-{timestamp}_{short_id}.tar` (or `.tar.gz` when compressed).
 - Sets permissions to read-only (`0o444`).
 
 #### Stage 3: Out-of-Place Staging Transformation
@@ -201,10 +201,15 @@ tur-adm rollback [--snapshot <path_or_id>]
 
 ## Reference Implementation
 
-- `src/tur/migrations/base.py` — Base `Migration` class and migration registry.
-- `src/tur/migrations/runner.py` — 5-stage migration execution engine with staging and atomic swaps.
-- `src/tur/cli/admin.py` — `tur-adm migrate`, `tur-adm rollback`, and `tur-adm backups` subcommands.
-- `tests/test_migrations.py` — Synthetic schema upgrade, failure rollback, and snapshot verification tests.
+- `src/tur/models.py` — `CURRENT_STORAGE_SCHEMA_VERSION`, `MIN_SUPPORTED_STORAGE_SCHEMA_VERSION`, `StorageMigrationRequiredError` (`StorageMigrationRequired`), and `storage_schema_version` / `schema_version` fields on `PersonaIndex`, `SystemState`, and `Memory`.
+- `src/tur/paths.py` — `BACKUPS_DIRNAME` and `resolve_backups_dir()`.
+- `src/tur/migrations/base.py` — `Migration`, `MigrationRegistry`, `default_registry`, `detect_storage_schema_version()`, and `ensure_storage_compatible()`.
+- `src/tur/migrations/runner.py` — `MigrationRunner` (5-stage atomic migration lifecycle), `create_snapshot()`, `list_snapshots()`, `resolve_snapshot()`, `prune_snapshots()`, `restore_snapshot()`, `verify_store_integrity()`, and CWE-22 `safe_extract_tar()`.
+- `src/tur/persona.py` & `src/tur/session.py` — Read-only `ensure_storage_compatible()` guards on `get_active_persona_id()` and `load_system_state()`.
+- `src/tur/cli/admin.py` — `tur-adm migrate`, `tur-adm rollback`, `tur-adm backups list/prune`, and `tur-adm clean --keep-snapshots`.
+- `docs/operations/storage-migrations.md` & `docs/concepts/tri-partite-architecture.md` — Operational migration guide, schema versioning specification, and Traveler/Terrain troubleshooting.
+- `docs/reviews/REV-0009-EP-0125-council-review.md` — Council of Giants nine-pillar audit and ratification report.
+- `tests/test_migrations.py` — Synthetic schema upgrade, multi-step chaining, interrupted migration, Stage 4 integrity/semantic failure, tarball rollback, symlink & Tar Slip containment, reverse-swap recovery, runtime non-mutation guards, and admin CLI tests.
 
 ## Rejected Ideas
 
@@ -217,11 +222,14 @@ tur-adm rollback [--snapshot <path_or_id>]
 
 ## Open Questions
 
-- [ ] Should `tur-adm migrate` automatically run when `tur-adm clean` detects a valid backup older than 30 days?
-- [ ] Should snapshots be optionally compressed with gzip when persona memory stores exceed 500MB?
+- [x] Should snapshots be optionally compressed with gzip when persona memory stores exceed 500MB? *(Implemented: auto-compresses at `>= 500MB` and supports explicit `--compress/--no-compress`.)*
+- [ ] Should `tur-adm migrate` automatically prompt when `tur-adm clean` detects unmigrated stores?
 
 ## Change Log
 
+* **2026-12-02:**
+    * Completed Council of Giants 9-pillar audit and remediations ([REV-0009](../reviews/REV-0009-EP-0125-council-review.md)): hardened symlink/Tar Slip containment, expanded Stage 4 semantic fingerprinting across L1 metadata/L2 relations/constitutions/sessions, added TOCTOU lock re-verification, safe reverse-swap retention, L2 `schema_version` round-trip conservation, Traveler+Terrain runtime guards, multi-store rollback disambiguation, and operational documentation.
+    * Implemented EP-0125 across `src/tur/migrations/`, `src/tur/models.py`, `src/tur/paths.py`, `src/tur/memory/`, `src/tur/persona.py`, `src/tur/session.py`, `src/tur/cli/admin.py`, and `tests/test_migrations.py`; promoted status to **Implemented**.
 * **2026-08-21:**
     * Initial Draft authored by Ariel (v5.4.0) & The Architect establishing the 5-Stage Migration Lifecycle and Zero
       Data Loss guarantees.

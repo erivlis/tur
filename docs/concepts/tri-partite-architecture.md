@@ -51,3 +51,20 @@ of tool execution belongs entirely to the Harness.
 This separation of concerns allows the Persona to become an obligate symbiote—able to be unplugged from one Harness and
 plugged into another without losing its identity or memories. We call the bridging mechanism between these layers the
 **Space Suit Protocol**.
+
+## Storage Schema Evolution & Migration Troubleshooting
+
+Both the global Traveler store (`~/.tur/`) and local Terrain store (`<workspace>/.tur/`) track an explicit integer
+`storage_schema_version` in `personas.yaml` and `state.yaml` (and `schema_version` in OKF L1 memory and L2 concept
+frontmatter).
+
+- **Read-Only Runtime Guard:** Agent commands (`tur wake`, `tur status`, `tur recall`, `tur introspect`) and MCP tools
+  never silently mutate storage schemas. If either Traveler or Terrain uses an unsupported schema version, Tur raises
+  `StorageMigrationRequiredError`.
+- **Independent Bank Upgrades:** Use `tur-adm migrate --global` or `tur-adm migrate --local` (or `tur-adm migrate` for
+  both) to execute the 5-stage atomic migration lifecycle with pre-migration read-only snapshots.
+- **Ambiguous Rollback:** When both Traveler and Terrain hold snapshots, `tur-adm rollback` requires `--global`,
+  `--local`, or an unambiguous `--snapshot <id>` so a workspace rollback cannot accidentally overwrite global identity.
+
+For full CLI flags, snapshot retention, and recovery procedures, see
+[Storage Migrations & Rollback Operations](../operations/storage-migrations.md).

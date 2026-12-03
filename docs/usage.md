@@ -507,6 +507,33 @@ tur agent list
 tur agent list --json
 ```
 
+### 24. Storage Migrations & Backups (`migrate`, `rollback`, `backups`)
+
+Administrative commands for evolving on-disk Tur storage schemas via the 5-stage atomic migration lifecycle (pre-flight audit, read-only tarball snapshot, out-of-place `.staging-<uuid>` transformation, semantic + Merkle verification, and atomic swap):
+
+```shell
+# Preview schema status and migration plan (read-only)
+tur-adm migrate --dry-run
+
+# Run atomic migration on both global (~/.tur) and local (.tur) storage banks
+tur-adm migrate --yes
+
+# Migrate only local workspace storage to a specific target version with gzip snapshot
+tur-adm migrate --local --target 2 --compress --yes
+
+# List available pre-migration snapshots (human table or JSON)
+tur-adm backups list
+tur-adm backups list --json
+
+# Restore storage bank from the latest (or specific) verified snapshot
+tur-adm rollback --yes
+tur-adm rollback --snapshot snapshot-v1-20261202_083000 --yes
+
+# Prune older snapshots while keeping the newest 5 per store
+tur-adm backups prune --keep 5 --yes
+tur-adm clean --keep-snapshots 5 --yes
+```
+
 ## Customization
 
 ### Theming
