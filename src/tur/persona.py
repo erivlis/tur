@@ -55,8 +55,8 @@ def dump_constitution_markdown(persona: Persona) -> str:
         frontmatter['protocols'] = [pr.model_dump() for pr in persona.protocols]
     if persona.speech_modulations:
         frontmatter['speech_modulations'] = [sm.model_dump() for sm in persona.speech_modulations]
-    if persona.compaction:
-        frontmatter['compaction'] = persona.compaction
+    if persona.compaction is not None:
+        frontmatter['compaction'] = persona.compaction.to_yaml_dict()
     if persona.metadata:
         frontmatter['metadata'] = persona.metadata
 

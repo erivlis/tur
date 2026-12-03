@@ -270,6 +270,105 @@ class UserProfile(BaseModel):
     core_values: list[str] = Field(default_factory=list, description="User's philosophical values")
 
 
+class IntrospectionStrategy(StrEnum):
+    """Execution strategy for persona-centric L2 memory introspection (EP-0119)."""
+
+    MONOLITHIC = 'monolithic'
+    """Single-pass persona-guided extraction with minimal deterministic verification and containment."""
+
+    CHAIN = 'chain'
+    """Ordered sequence of persona-defined reflection and extraction prompts."""
+
+    ASSEMBLY = 'assembly'
+    """Configurable multi-stage subagent pipeline."""
+
+
+class PromptChainStep(BaseModel):
+    """A single prompt step within a persona-defined introspection chain."""
+
+    name: str = Field(..., min_length=1, description='Unique step identifier (e.g., extract, refine).')
+    prompt: str = Field(..., min_length=1, description='Persona-owned instructions for this introspection step.')
+    description: str | None = Field(default=None, description='Optional progress label shown during execution.')
+
+    model_config = ConfigDict(frozen=True)
+
+
+class OntologyConfig(BaseModel):
+    """Persona-specific ontology extensions for L2 knowledge graph extraction."""
+
+    custom_edge_types: list[str] = Field(
+        default_factory=list,
+        description='Additional snake_case relation edge types accepted for this persona.',
+    )
+    custom_node_types: list[str] = Field(
+        default_factory=list,
+        description='Additional node types recognized for this persona.',
+    )
+
+    model_config = ConfigDict(frozen=True)
+
+
+class CompactionConfig(BaseModel):
+    """Persona-owned L2 introspection and compaction configuration (EP-0119)."""
+
+    strategy: IntrospectionStrategy = Field(
+        default=IntrospectionStrategy.ASSEMBLY,
+        description='Introspection execution strategy: monolithic, chain, or assembly.',
+    )
+    prompt: str | None = Field(
+        default=None,
+        description='Optional persona-owned system guidance for introspection extraction.',
+    )
+    reflection_criteria: list[str] = Field(
+        default_factory=list,
+        description='Persona-owned criteria injected into extraction and delegation prompts.',
+    )
+    steps: list[PromptChainStep] = Field(
+        default_factory=list,
+        description='Ordered prompt steps executed when strategy is chain.',
+    )
+    stages: list[str] = Field(
+        default_factory=list,
+        description='Opt-in built-in subagent stage names executed when strategy is assembly.',
+    )
+    subagents: list[dict[str, Any]] = Field(
+        default_factory=list,
+        description='Explicit subagent specifications (by class path or registry name) for assembly strategy.',
+    )
+    ontology: OntologyConfig = Field(
+        default_factory=OntologyConfig,
+        description='Persona-specific ontology extensions.',
+    )
+
+    model_config = ConfigDict(frozen=True, extra='allow')
+
+    def to_yaml_dict(self) -> dict[str, Any]:
+        """Serialize configuration to a minimal YAML-friendly dictionary."""
+        data: dict[str, Any] = {'strategy': self.strategy.value}
+        if self.prompt:
+            data['prompt'] = self.prompt
+        if self.reflection_criteria:
+            data['reflection_criteria'] = list(self.reflection_criteria)
+        if self.steps:
+            data['steps'] = [s.model_dump(mode='json', exclude_none=True) for s in self.steps]
+        if self.stages:
+            data['stages'] = list(self.stages)
+        if self.subagents:
+            data['subagents'] = [dict(sa) for sa in self.subagents]
+        ontology_dict: dict[str, Any] = {}
+        if self.ontology.custom_edge_types:
+            ontology_dict['custom_edge_types'] = list(self.ontology.custom_edge_types)
+        if self.ontology.custom_node_types:
+            ontology_dict['custom_node_types'] = list(self.ontology.custom_node_types)
+        if ontology_dict:
+            data['ontology'] = ontology_dict
+        if self.model_extra:
+            for key, value in self.model_extra.items():
+                if key not in data and value is not None:
+                    data[key] = value
+        return data
+
+
 class Persona(BaseModel):
     """
     The Master Schema for an engineered persona.
@@ -291,8 +390,8 @@ class Persona(BaseModel):
         default_factory=list, description='Available rhetorical styles to modulate the baseline voice'
     )
 
-    compaction: dict | None = Field(
-        default=None, description='Dynamic compaction pipeline config (The Pluggable Compaction Pipeline)'
+    compaction: CompactionConfig | None = Field(
+        default=None, description='Persona-owned introspection and compaction pipeline configuration (EP-0119)'
     )
 
     metadata: dict[str, str] = Field(

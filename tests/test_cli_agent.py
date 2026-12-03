@@ -647,9 +647,12 @@ def test_agent_resolve_cli_context_namespace_violation(mock_workspace, monkeypat
 def test_agent_introspect(mock_workspace, monkeypatch):
     import tur.cli.agent
 
+    captured_kwargs: dict = {}
+
     def fake_run_intro(*args, **kwargs):
         import networkx as nx
 
+        captured_kwargs.update(kwargs)
         g = nx.DiGraph()
         g.add_node('concept_1', label='Root Concept')
         return g
@@ -659,8 +662,27 @@ def test_agent_introspect(mock_workspace, monkeypatch):
 
     intro_res = runner.invoke(agent_app, ['introspect', '--all', '--visualize'])
     assert intro_res.exit_code == 0
-    assert 'Introspection Assembly completed successfully' in intro_res.stdout
+    assert 'Introspection (assembly) completed successfully' in intro_res.stdout
     assert '--- Mermaid L2 Graph ---' in intro_res.stdout
+
+    # Test --monolithic override forwarding
+    captured_kwargs.clear()
+    mono_res = runner.invoke(agent_app, ['introspect', '--monolithic'])
+    assert mono_res.exit_code == 0
+    assert 'Introspection (monolithic) completed successfully' in mono_res.stdout
+    assert captured_kwargs.get('monolithic') is True
+
+    # Test --strategy override forwarding
+    captured_kwargs.clear()
+    chain_res = runner.invoke(agent_app, ['introspect', '--strategy', 'chain'])
+    assert chain_res.exit_code == 0
+    assert 'Introspection (chain) completed successfully' in chain_res.stdout
+    assert captured_kwargs.get('strategy') == 'chain'
+
+    # Test conflicting --monolithic and --strategy assembly
+    conflict_res = runner.invoke(agent_app, ['introspect', '--monolithic', '--strategy', 'assembly'])
+    assert conflict_res.exit_code == 1
+    assert 'Conflicting options' in conflict_res.stdout
 
     # Test delegation handling
     def mock_delegation(*args, **kwargs):

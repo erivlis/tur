@@ -340,15 +340,21 @@ _background_tasks: set[asyncio.Task] = set()
 
 @mcp.tool()
 @mcp_contention_guard()
-async def introspect(bootstrap: bool = False, ctx: Context | None = None) -> str:
+async def introspect(
+    bootstrap: bool = False,
+    strategy: str | None = None,
+    monolithic: bool = False,
+    ctx: Context | None = None,
+) -> str:
     """
-    Compress L1 event logs into the L2 Cognitive Map using the Council Assembly pipeline.
-    This runs the full introspection compaction loop, consolidating raw memories
-    into permanent concepts and relations.
+    Compress L1 event logs into the L2 Cognitive Map using the active persona's configured
+    introspection strategy (monolithic, chain, or assembly).
 
     Args:
         bootstrap(bool): If True, forces a complete re-bootstrap of the graph from all memories,
                          clearing any existing graph.
+        strategy(str | None): Optional per-run strategy override: 'monolithic', 'chain', or 'assembly'.
+        monolithic(bool): If True, runs single-pass persona introspection (shortcut for strategy='monolithic').
     """
     active_id = get_active_persona_id()
     persona_dir = get_persona_path(active_id)
@@ -367,26 +373,39 @@ async def introspect(bootstrap: bool = False, ctx: Context | None = None) -> str
                         _background_tasks.add(t2)
                         t2.add_done_callback(_background_tasks.discard)
 
-        from tur.memory.introspection import format_graph_as_mermaid, run_introspection
+        from tur.memory.introspection import (
+            format_graph_as_mermaid,
+            load_persona_introspection_context,
+            resolve_introspection_strategy,
+            run_introspection,
+        )
+
+        _, compaction_cfg = load_persona_introspection_context(persona_dir)
+        expected_strategy = resolve_introspection_strategy(
+            compaction_cfg, strategy=strategy, monolithic=monolithic
+        ).value
 
         graph = run_introspection(
             persona_dir,
             bootstrap=bootstrap,
             mcp_context=ctx,
             progress_callback=on_mcp_progress,
+            strategy=strategy,
+            monolithic=monolithic,
         )
         await asyncio.sleep(0)
 
+        resolved_strategy = graph.graph.get('introspection_strategy') or expected_strategy
         node_count = graph.number_of_nodes()
         edge_count = graph.number_of_edges()
         mermaid = format_graph_as_mermaid(graph)
     except LockTimeoutError:
         raise
     except Exception as e:
-        return f'Error during Council Introspection: {e}'
+        return f'Error during introspection: {e}'
     else:
         return (
-            f'Council Introspection complete. '
+            f'Introspection complete (strategy: {resolved_strategy}). '
             f'L2 Cognitive Map: {node_count} nodes, {edge_count} edges.\n\n'
             f'```mermaid\n{mermaid}\n```'
         )

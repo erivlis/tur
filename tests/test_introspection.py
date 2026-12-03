@@ -187,7 +187,7 @@ def test_introspect_cli_command(temp_workspace):
     runner = CliRunner()
     result = runner.invoke(app, ['introspect', '--all', '--test-mode', '--visualize'])
     assert result.exit_code == 0
-    assert 'Introspection Assembly completed successfully' in result.output
+    assert 'Introspection (assembly) completed successfully' in result.output
     assert 'Mermaid L2 Graph' in result.output
 
 
@@ -686,3 +686,305 @@ def test_introspection_progress_callback(temp_workspace):
     assert len(steps_recorded) == 9
     assert steps_recorded[0] == (1, 9, 'Verifying cryptographic Merkle integrity...')
     assert steps_recorded[-1] == (9, 9, 'Pruning subsumed & orphaned graph edges...')
+
+
+def test_constitution_compaction_config_roundtrip_and_precedence(temp_workspace):
+    """EP-0119: CompactionConfig round-trips through CONSTITUTION.md and takes precedence over persona.yaml."""
+    from tur.memory.introspection import load_persona_introspection_context
+    from tur.models import CompactionConfig, IntrospectionStrategy, OntologyConfig, Persona, PromptChainStep
+    from tur.persona import load_persona, save_constitution
+
+    _, persona_dir = temp_workspace
+
+    # Legacy persona.yaml has assembly, while CONSTITUTION.md configures monolithic + custom ontology
+    compaction = CompactionConfig(
+        strategy=IntrospectionStrategy.MONOLITHIC,
+        prompt='Focus on legal precedent and statutory citations.',
+        reflection_criteria=['Cite governing statutes explicitly', 'Flag unresolved legal ambiguity'],
+        steps=[PromptChainStep(name='extract', prompt='Extract legal holdings.')],
+        ontology=OntologyConfig(
+            custom_edge_types=['cites_statute'],
+            custom_node_types=['Statute'],
+        ),
+    )
+    persona_obj = Persona(
+        name='Justitia',
+        version='1.0.0',
+        aleph='Preserve clear legal reasoning.',
+        compaction=compaction,
+    )
+    save_constitution(persona_dir, persona_obj)
+
+    reloaded = load_persona(persona_dir)
+    assert reloaded.compaction is not None
+    assert reloaded.compaction.strategy == IntrospectionStrategy.MONOLITHIC
+    assert reloaded.compaction.prompt == 'Focus on legal precedent and statutory citations.'
+    assert reloaded.compaction.reflection_criteria == [
+        'Cite governing statutes explicitly',
+        'Flag unresolved legal ambiguity',
+    ]
+    assert reloaded.compaction.ontology.custom_edge_types == ['cites_statute']
+    assert reloaded.compaction.ontology.custom_node_types == ['Statute']
+
+    loaded_persona, loaded_cfg = load_persona_introspection_context(persona_dir)
+    assert loaded_persona is not None
+    assert loaded_persona.name == 'Justitia'
+    assert loaded_cfg.strategy == IntrospectionStrategy.MONOLITHIC
+
+
+def test_monolithic_strategy_runs_minimal_three_stage_pipeline(temp_workspace):
+    """EP-0119: monolithic strategy runs IntegrityVerifier -> OntologyExtractor -> BoundaryEnforcer (3 stages)."""
+    _, persona_dir = temp_workspace
+    memory_manager = MemoryManager(base_dir=persona_dir)
+    memory_manager.save(
+        Memory(
+            timestamp=datetime(2026, 6, 8, 12, 0, 0),
+            type=MemoryType.FACT,
+            scope=MemoryScope.INCARNATION,
+            content='Monolithic compaction fact.',
+        )
+    )
+
+    steps_recorded: list[tuple[int, int, str]] = []
+
+    def callback(current: int, total: int, description: str) -> None:
+        steps_recorded.append((current, total, description))
+
+    graph = run_introspection(
+        persona_dir,
+        bootstrap=True,
+        test_mode=True,
+        monolithic=True,
+        progress_callback=callback,
+    )
+
+    assert graph.number_of_nodes() == 1
+    assert graph.graph['introspection_strategy'] == 'monolithic'
+    assert len(steps_recorded) == 3
+    assert [step[0] for step in steps_recorded] == [1, 2, 3]
+    assert all(step[1] == 3 for step in steps_recorded)
+    assert steps_recorded[0][2] == 'Verifying cryptographic Merkle integrity...'
+    assert steps_recorded[1][2] == 'Extracting ontological concepts & relationships...'
+    assert steps_recorded[2][2] == 'Enforcing ontological boundary constraints...'
+
+
+def test_chain_strategy_executes_persona_prompt_steps_in_order(temp_workspace, monkeypatch):
+    """EP-0119: chain strategy executes ordered persona-owned PromptChainSteps and merges outputs sequentially."""
+    import json
+
+    from tur import _helpers
+    from tur.models import CompactionConfig, IntrospectionStrategy, Persona, PromptChainStep
+    from tur.persona import save_constitution
+
+    _, persona_dir = temp_workspace
+    persona_obj = Persona(
+        name='Chronicle',
+        version='1.0.0',
+        aleph='Distill historical timelines cleanly.',
+        compaction=CompactionConfig(
+            strategy=IntrospectionStrategy.CHAIN,
+            reflection_criteria=['Preserve chronological causality'],
+            steps=[
+                PromptChainStep(
+                    name='extract-events',
+                    prompt='First pass: extract core events and facts.',
+                    description='Chain Pass 1: Extracting events...',
+                ),
+                PromptChainStep(
+                    name='link-causes',
+                    prompt='Second pass: connect causal links between extracted events.',
+                    description='Chain Pass 2: Linking causes...',
+                ),
+            ],
+        ),
+    )
+    save_constitution(persona_dir, persona_obj)
+
+    memory_manager = MemoryManager(base_dir=persona_dir)
+    mem = Memory(
+        timestamp=datetime(2026, 6, 8, 12, 0, 0),
+        type=MemoryType.FACT,
+        scope=MemoryScope.INCARNATION,
+        content='Migration v1 preceded v2.',
+    )
+    memory_manager.save(mem)
+
+    captured_prompts: list[str] = []
+    responses = [
+        json.dumps(
+            {
+                'nodes': [
+                    {'id': 'migration-v1', 'type': 'Fact', 'content': 'Version 1 migration', 'sources': [mem.id]},
+                    {'id': 'migration-v2', 'type': 'Fact', 'content': 'Version 2 migration', 'sources': [mem.id]},
+                ],
+                'edges': [],
+            }
+        ),
+        json.dumps(
+            {
+                'nodes': [],
+                'edges': [{'source': 'migration-v1', 'target': 'migration-v2', 'type': 'precedes', 'confidence': 1.0}],
+            }
+        ),
+    ]
+
+    def fake_require_inference(*, prompt: str, **kwargs) -> str:
+        captured_prompts.append(prompt)
+        return responses[len(captured_prompts) - 1]
+
+    monkeypatch.setattr(_helpers, 'require_inference', fake_require_inference)
+
+    progress_events: list[tuple[int, int, str]] = []
+    graph = run_introspection(
+        persona_dir,
+        bootstrap=True,
+        test_mode=False,
+        progress_callback=lambda c, t, d: progress_events.append((c, t, d)),
+    )
+
+    assert graph.graph['introspection_strategy'] == 'chain'
+    assert len(captured_prompts) == 2
+    assert 'First pass: extract core events and facts.' in captured_prompts[0]
+    assert 'Second pass: connect causal links between extracted events.' in captured_prompts[1]
+    assert 'Preserve chronological causality' in captured_prompts[0]
+    # Second prompt should see nodes extracted in pass 1
+    assert 'migration-v1' in captured_prompts[1]
+    # Policy vs. Mechanism check: no hardcoded anthropomorphic subagent names
+    for p in captured_prompts:
+        assert 'Russell Subagent' not in p
+        assert 'Council' not in p
+
+    assert graph.has_edge('migration-v1', 'migration-v2')
+    assert graph.edges['migration-v1', 'migration-v2']['type'] == 'precedes'
+    assert len(progress_events) == 4  # IntegrityVerifier + 2 chain steps + BoundaryEnforcer
+    assert progress_events[1] == (2, 4, 'Chain Pass 1: Extracting events...')
+    assert progress_events[2] == (3, 4, 'Chain Pass 2: Linking causes...')
+
+
+def test_assembly_strategy_opt_in_stages_and_validation(temp_workspace):
+    """EP-0119: assembly strategy supports opt-in built-in stage selection and rejects unknown stages/strategies."""
+    _, persona_dir = temp_workspace
+    memory_manager = MemoryManager(base_dir=persona_dir)
+    memory_manager.save(
+        Memory(
+            timestamp=datetime(2026, 6, 8, 12, 0, 0),
+            type=MemoryType.FACT,
+            scope=MemoryScope.INCARNATION,
+            content='Opt-in stage fact.',
+        )
+    )
+
+    config = {
+        'strategy': 'assembly',
+        'stages': ['IntegrityVerifier', 'OntologyExtractor', 'SymmetryValidator', 'BoundaryEnforcer'],
+    }
+    assembly = IntrospectionAssembly(config)
+    assert [a.name for a in assembly.agents] == [
+        'IntegrityVerifier',
+        'OntologyExtractor',
+        'SymmetryValidator',
+        'BoundaryEnforcer',
+    ]
+
+    # Registry-by-name subagents format also works
+    by_name = IntrospectionAssembly({'subagents': [{'name': 'IntegrityVerifier'}, {'name': 'BoundaryEnforcer'}]})
+    assert [a.name for a in by_name.agents] == ['IntegrityVerifier', 'BoundaryEnforcer']
+
+    # Unknown stage fails fast
+    with pytest.raises(ValueError, match="Unknown introspection stage 'NotARealStage'"):
+        IntrospectionAssembly({'strategy': 'assembly', 'stages': ['NotARealStage']})
+
+    # Invalid runtime strategy override fails fast
+    with pytest.raises(ValueError, match="Invalid introspection strategy 'bogus'"):
+        IntrospectionAssembly(None, strategy='bogus')
+
+    # Conflicting monolithic=True and strategy='chain' fails fast
+    with pytest.raises(ValueError, match='Conflicting options'):
+        IntrospectionAssembly(None, strategy='chain', monolithic=True)
+
+
+def test_persona_prompt_and_custom_ontology_in_delegation_and_merge(temp_workspace, monkeypatch):
+    """EP-0119: Persona directives, criteria, and custom ontology flow into delegation prompt and graph merge."""
+    from tur.models import CompactionConfig, IntrospectionStrategy, OntologyConfig, Persona
+    from tur.persona import save_constitution
+
+    _, persona_dir = temp_workspace
+    persona_obj = Persona(
+        name='Synthesizer',
+        version='1.0.0',
+        aleph='Capture engineering invariants precisely.',
+        compaction=CompactionConfig(
+            strategy=IntrospectionStrategy.MONOLITHIC,
+            prompt='Prioritize interface contracts and failure modes.',
+            reflection_criteria=['Separate policy from mechanism'],
+            ontology=OntologyConfig(
+                custom_edge_types=['mitigates_risk'],
+                custom_node_types=['Runbook'],
+            ),
+        ),
+    )
+    save_constitution(persona_dir, persona_obj)
+
+    memory_manager = MemoryManager(base_dir=persona_dir)
+    mem = Memory(
+        timestamp=datetime(2026, 6, 8, 12, 0, 0),
+        type=MemoryType.FACT,
+        scope=MemoryScope.INCARNATION,
+        content='Runbook rb-01 mitigates disk exhaustion.',
+    )
+    memory_manager.save(mem)
+    monkeypatch.delenv('GEMINI_API_KEY', raising=False)
+    monkeypatch.delenv('TUR_LLM_API_KEY', raising=False)
+
+    # Delegation prompt should contain persona directives & custom ontology and no hardcoded Russell/Council
+    runner = CliRunner()
+    res = runner.invoke(app, ['introspect', '--all'])
+    assert res.exit_code == 0
+    assert 'Synthesizer' in res.output
+    assert 'Prioritize interface contracts and failure modes.' in res.output
+    assert 'Separate policy from mechanism' in res.output
+    assert 'mitigates_risk' in res.output
+    assert 'Runbook' in res.output
+    assert 'Russell Subagent' not in res.output
+
+    # Custom node/edge types merge cleanly when read from CONSTITUTION.md
+    extracted = ExtractedGraph(
+        nodes=[
+            ExtractedNode(id='rb-01', type='runbook', content='Disk cleanup runbook.', sources=[mem.id]),
+            ExtractedNode(id='disk-full', type='fact', content='Disk exhaustion risk.', sources=[mem.id]),
+        ],
+        edges=[
+            ExtractedEdge(source='rb-01', target='disk-full', type='mitigates_risk', confidence=0.95),
+        ],
+    )
+    merged_graph = run_introspection(persona_dir, bootstrap=True, commit_payload=extracted)
+    assert merged_graph.nodes['rb-01']['type'] == 'Runbook'
+    assert merged_graph.has_edge('rb-01', 'disk-full')
+    assert merged_graph.edges['rb-01', 'disk-full']['type'] == 'mitigates_risk'
+    assert merged_graph.graph['introspection_strategy'] == 'monolithic'
+
+
+def test_introspect_cli_monolithic_and_chain_flags(temp_workspace):
+    """EP-0119: CLI supports --monolithic and --strategy chain overrides end-to-end."""
+    _, persona_dir = temp_workspace
+    memory_manager = MemoryManager(base_dir=persona_dir)
+    memory_manager.save(
+        Memory(
+            timestamp=datetime(2026, 6, 8, 12, 0, 0),
+            type=MemoryType.INSIGHT,
+            scope=MemoryScope.INCARNATION,
+            content='CLI strategy test memory.',
+        )
+    )
+
+    runner = CliRunner()
+    mono_res = runner.invoke(app, ['introspect', '--all', '--test-mode', '--monolithic'])
+    assert mono_res.exit_code == 0
+    assert 'strategy: monolithic' in mono_res.output
+    assert 'Introspection (monolithic) completed successfully' in mono_res.output
+
+    chain_res = runner.invoke(app, ['introspect', '--all', '--test-mode', '--strategy', 'chain'])
+    assert chain_res.exit_code == 0
+    assert 'strategy: chain' in chain_res.output
+    assert 'Introspection (chain) completed successfully' in chain_res.output
+

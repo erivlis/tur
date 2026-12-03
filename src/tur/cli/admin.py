@@ -28,15 +28,22 @@ from tur.cli.common import (
     run_scaffold_cli,
 )
 from tur.memory import (
+    DEFAULT_ASSEMBLY_STAGES,
     DEFAULT_EMBEDDING_MODEL,
     MODEL_ALIASES,
     RECOMMENDED_MODELS,
+    IntrospectionAssembly,
     MemoryManager,
     VectorEngine,
     is_model_compatible,
+    load_persona_introspection_context,
+    parse_compaction_config,
 )
 from tur.models import (
+    CompactionConfig,
+    IntrospectionStrategy,
     MemoryType,
+    OntologyConfig,
     PersonaIndex,
     SessionNotes,
 )
@@ -255,12 +262,16 @@ def persona_view(
 
         active_id = persona.get_active_persona_id(identifier)
         persona_dir = persona.get_persona_path(active_id)
+        constitution_md = persona_dir / 'CONSTITUTION.md'
         persona_yaml = persona_dir / PERSONA_FILENAME
-        if not persona_yaml.exists():
-            console.print(f"[red]Error: persona.yaml not found for '{active_id}'[/red]")
+        if constitution_md.exists():
+            pdata: dict[str, Any] = persona.parse_constitution_markdown(constitution_md.read_text(encoding='utf-8'))
+        elif persona_yaml.exists():
+            with open(persona_yaml, encoding='utf-8') as f:
+                pdata = yaml_safe_load(f) or {}
+        else:
+            console.print(f"[red]Error: CONSTITUTION.md / persona.yaml not found for '{active_id}'[/red]")
             return
-        with open(persona_yaml, encoding='utf-8') as f:
-            pdata: dict = yaml_safe_load(f) or {}
 
         table = Table(box=box.SIMPLE, show_header=False)
         table.add_column('Key', style=STYLE_BOLD_CYAN)
@@ -269,6 +280,16 @@ def persona_view(
         table.add_row('Name', pdata.get('name', active_id))
         table.add_row('Version', pdata.get('version', 'unknown'))
         table.add_row('Description', pdata.get('description', '-'))
+
+        compaction_cfg = parse_compaction_config(pdata.get('compaction'))
+        introspection_summary = compaction_cfg.strategy.value
+        if compaction_cfg.stages:
+            introspection_summary += f' (stages: {", ".join(compaction_cfg.stages)})'
+        elif compaction_cfg.subagents:
+            introspection_summary += f' ({len(compaction_cfg.subagents)} custom subagents)'
+        elif compaction_cfg.steps:
+            introspection_summary += f' ({len(compaction_cfg.steps)} chain steps)'
+        table.add_row('Introspection', introspection_summary)
 
         principles = pdata.get('principles', [])
         if principles:
@@ -294,6 +315,167 @@ def persona_view(
     except Exception as e:
         console.print(f'[red]Error viewing persona: {e}[/red]')
         raise typer.Exit(code=1)
+
+
+def _persist_persona_compaction(persona_dir: Path, compaction_cfg: CompactionConfig | None) -> Path:
+    """Persist updated compaction config to CONSTITUTION.md (preferred) and sync legacy persona.yaml if present."""
+    constitution_path = persona_dir / 'CONSTITUTION.md'
+    persona_yaml_path = persona_dir / PERSONA_FILENAME
+
+    try:
+        persona_obj = persona.load_persona(persona_dir)
+    except Exception:
+        persona_obj = None
+
+    saved_path = constitution_path
+    if persona_obj is not None and (constitution_path.exists() or not persona_yaml_path.exists()):
+        updated_persona = persona_obj.model_copy(update={'compaction': compaction_cfg})
+        saved_path = persona.save_constitution(persona_dir, updated_persona)
+    elif constitution_path.exists():
+        raw_data = persona.parse_constitution_markdown(constitution_path.read_text(encoding='utf-8'))
+        if compaction_cfg is None:
+            raw_data.pop('compaction', None)
+        else:
+            raw_data['compaction'] = compaction_cfg.to_yaml_dict()
+        updated_persona = persona.Persona(**raw_data)
+        saved_path = persona.save_constitution(persona_dir, updated_persona)
+
+    if persona_yaml_path.exists():
+        with open(persona_yaml_path, encoding='utf-8') as f:
+            pdata: dict[str, Any] = yaml_safe_load(f) or {}
+        if compaction_cfg is None:
+            pdata.pop('compaction', None)
+        else:
+            pdata['compaction'] = compaction_cfg.to_yaml_dict()
+        with open(persona_yaml_path, 'w', encoding='utf-8') as f:
+            yaml.dump(pdata, f, sort_keys=False)
+        if not constitution_path.exists():
+            saved_path = persona_yaml_path
+
+    return saved_path
+
+
+def _render_introspection_config_panel(label: str, cfg: CompactionConfig) -> None:
+    table = Table(box=box.SIMPLE, show_header=False)
+    table.add_column('Key', style=STYLE_BOLD_CYAN)
+    table.add_column('Value')
+    table.add_row('Strategy', cfg.strategy.value)
+    table.add_row('Prompt', cfg.prompt or '(default)')
+    table.add_row(
+        'Reflection Criteria',
+        '\n'.join(f'- {c}' for c in cfg.reflection_criteria) if cfg.reflection_criteria else '(none)',
+    )
+    if cfg.stages:
+        table.add_row('Assembly Stages', ', '.join(cfg.stages))
+    elif cfg.subagents:
+        table.add_row('Assembly Subagents', ', '.join(sa.get('name') or sa.get('class', '?') for sa in cfg.subagents))
+    else:
+        table.add_row('Assembly Stages', f'default ({len(DEFAULT_ASSEMBLY_STAGES)} built-in stages)')
+    if cfg.steps:
+        table.add_row('Chain Steps', ', '.join(step.name for step in cfg.steps))
+    if cfg.ontology.custom_edge_types:
+        table.add_row('Custom Edge Types', ', '.join(cfg.ontology.custom_edge_types))
+    if cfg.ontology.custom_node_types:
+        table.add_row('Custom Node Types', ', '.join(cfg.ontology.custom_node_types))
+    console.print(Panel(table, title=f'[bold]Persona Introspection: {label}[/bold]', border_style='cyan'))
+
+
+@persona_app.command('introspection')
+@require_human
+def persona_introspection(
+    identifier: Annotated[str | None, typer.Argument(help=HELP_ADMIN_PERSONA_ARG)] = None,
+    strategy: Annotated[
+        str | None,
+        typer.Option('--strategy', help='Set introspection strategy: monolithic, chain, or assembly.'),
+    ] = None,
+    stages: Annotated[
+        list[str] | None,
+        typer.Option('--stage', help='Opt-in built-in assembly stage name (repeatable).'),
+    ] = None,
+    prompt: Annotated[
+        str | None,
+        typer.Option('--prompt', help='Custom persona-owned introspection instructions.'),
+    ] = None,
+    criteria: Annotated[
+        list[str] | None,
+        typer.Option('--criterion', help='Persona reflection criterion (repeatable).'),
+    ] = None,
+    custom_edge_types: Annotated[
+        list[str] | None,
+        typer.Option('--custom-edge-type', help='Custom snake_case ontology edge type (repeatable).'),
+    ] = None,
+    custom_node_types: Annotated[
+        list[str] | None,
+        typer.Option('--custom-node-type', help='Custom ontology node type (repeatable).'),
+    ] = None,
+    reset: Annotated[
+        bool,
+        typer.Option('--reset', help='Clear custom introspection config and restore defaults.'),
+    ] = False,
+) -> None:
+    """Inspect or configure a persona's L2 introspection strategy, stages, prompts, and ontology extensions."""
+    try:
+        active_id = persona.get_active_persona_id(identifier)
+        persona_dir = persona.get_persona_path(active_id)
+        persona_obj, current_cfg = load_persona_introspection_context(persona_dir)
+        label = persona_obj.name if persona_obj is not None else active_id
+
+        has_updates = any(
+            x is not None for x in (strategy, stages, prompt, criteria, custom_edge_types, custom_node_types)
+        )
+        if not reset and not has_updates:
+            _render_introspection_config_panel(label, current_cfg)
+            console.print(f'[dim]Built-in stages: {", ".join(DEFAULT_ASSEMBLY_STAGES)}[/dim]')
+            return
+
+        if reset:
+            saved_path = _persist_persona_compaction(persona_dir, None)
+            console.print(f"[green]Reset introspection configuration for '{label}' ({saved_path.name}).[/green]")
+            _render_introspection_config_panel(label, CompactionConfig())
+            return
+
+        new_strategy = current_cfg.strategy
+        if strategy is not None:
+            try:
+                new_strategy = IntrospectionStrategy(strategy.strip().lower())
+            except ValueError as exc:
+                valid = ', '.join(s.value for s in IntrospectionStrategy)
+                raise ValueError(f"Invalid strategy '{strategy}'. Expected one of: {valid}.") from exc
+
+        resolved_edge_types = (
+            list(custom_edge_types)
+            if custom_edge_types is not None
+            else list(current_cfg.ontology.custom_edge_types)
+        )
+        resolved_node_types = (
+            list(custom_node_types)
+            if custom_node_types is not None
+            else list(current_cfg.ontology.custom_node_types)
+        )
+        new_ontology = OntologyConfig(
+            custom_edge_types=resolved_edge_types,
+            custom_node_types=resolved_node_types,
+        )
+        new_cfg = CompactionConfig(
+            strategy=new_strategy,
+            prompt=prompt if prompt is not None else current_cfg.prompt,
+            reflection_criteria=list(criteria) if criteria is not None else list(current_cfg.reflection_criteria),
+            steps=list(current_cfg.steps),
+            stages=list(stages) if stages is not None else list(current_cfg.stages),
+            subagents=[] if stages is not None else list(current_cfg.subagents),
+            ontology=new_ontology,
+        )
+
+        # Validate pipeline construction before persisting
+        IntrospectionAssembly(new_cfg)
+
+        saved_path = _persist_persona_compaction(persona_dir, new_cfg)
+        console.print(
+            f"[green]Updated introspection configuration for '{label}' ({saved_path.name}).[/green]"
+        )
+        _render_introspection_config_panel(label, new_cfg)
+    except Exception as e:
+        handle_cli_error(e, 'Error configuring persona introspection')
 
 
 @persona_app.command('get')

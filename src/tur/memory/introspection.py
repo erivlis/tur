@@ -16,7 +16,16 @@ from pydantic import BaseModel, Field
 from tur._helpers import yaml_safe_load
 from tur.locking import HEAVY_LOCK_TIMEOUT_SECONDS, state_lock
 from tur.memory.storage import MemoryManager
-from tur.models import EdgeType, HarnessDelegationError, MemoryType, NodeType
+from tur.models import (
+    CompactionConfig,
+    EdgeType,
+    HarnessDelegationError,
+    IntrospectionStrategy,
+    MemoryType,
+    NodeType,
+    Persona,
+    PromptChainStep,
+)
 from tur.text import is_snake_identifier
 
 ProgressCallback = Callable[[int, int, str], Any]
@@ -33,17 +42,139 @@ STAGE_DESCRIPTIONS: dict[str, str] = {
     'GraphPruner': 'Pruning subsumed & orphaned graph edges...',
 }
 
+DEFAULT_CHAIN_STEPS: tuple[PromptChainStep, ...] = (
+    PromptChainStep(
+        name='extract',
+        prompt=(
+            'Extract canonical concepts, decisions, constraints, facts, and relationships from the '
+            'input L1 memories while preserving source memory attribution.'
+        ),
+        description='Executing prompt chain step 1/2 (extract)...',
+    ),
+    PromptChainStep(
+        name='refine',
+        prompt=(
+            'Review the extracted L2 graph against the persona directives and reflection criteria. '
+            'Consolidate near-duplicate nodes, tighten edge types, and preserve all source attributions.'
+        ),
+        description='Executing prompt chain step 2/2 (refine)...',
+    ),
+)
+
+
+def parse_compaction_config(raw: CompactionConfig | dict[str, Any] | None) -> CompactionConfig:
+    """Normalize raw compaction config (None, dict, or CompactionConfig) into a validated CompactionConfig."""
+    if raw is None:
+        return CompactionConfig()
+    if isinstance(raw, CompactionConfig):
+        return raw
+    if isinstance(raw, dict):
+        return CompactionConfig.model_validate(raw)
+    raise TypeError(f'Unsupported compaction configuration type: {type(raw).__name__}')
+
+
+def resolve_introspection_strategy(
+    compaction_config: CompactionConfig,
+    strategy: str | IntrospectionStrategy | None = None,
+    monolithic: bool = False,
+) -> IntrospectionStrategy:
+    """Resolve the active introspection execution strategy from config and runtime overrides."""
+    parsed_override: IntrospectionStrategy | None = None
+    if strategy is not None:
+        raw_strategy = strategy.value if isinstance(strategy, IntrospectionStrategy) else str(strategy).strip().lower()
+        try:
+            parsed_override = IntrospectionStrategy(raw_strategy)
+        except ValueError as exc:
+            valid = ', '.join(s.value for s in IntrospectionStrategy)
+            raise ValueError(f"Invalid introspection strategy '{strategy}'. Expected one of: {valid}.") from exc
+
+    if monolithic and parsed_override is not None and parsed_override != IntrospectionStrategy.MONOLITHIC:
+        raise ValueError(
+            f"Conflicting options: monolithic=True cannot be combined with strategy='{parsed_override.value}'."
+        )
+
+    if monolithic:
+        return IntrospectionStrategy.MONOLITHIC
+    if parsed_override is not None:
+        return parsed_override
+    return compaction_config.strategy
+
+
+def load_persona_introspection_context(persona_dir: Path) -> tuple[Persona | None, CompactionConfig]:
+    """Load Persona identity and CompactionConfig from CONSTITUTION.md (preferred) or persona.yaml (fallback)."""
+    from tur.persona import load_persona, parse_constitution_markdown
+
+    try:
+        persona_obj = load_persona(persona_dir)
+    except Exception:
+        persona_obj = None
+    else:
+        return persona_obj, parse_compaction_config(persona_obj.compaction)
+
+    constitution_path = persona_dir / 'CONSTITUTION.md'
+    if constitution_path.exists():
+        with contextlib.suppress(Exception):
+            raw_data = parse_constitution_markdown(constitution_path.read_text(encoding='utf-8'))
+            if isinstance(raw_data, dict) and raw_data.get('compaction') is not None:
+                return None, parse_compaction_config(raw_data.get('compaction'))
+
+    persona_yaml_path = persona_dir / 'persona.yaml'
+    if persona_yaml_path.exists():
+        with contextlib.suppress(Exception), open(persona_yaml_path, encoding='utf-8') as f:
+            pdata: dict[str, Any] = yaml_safe_load(f) or {}
+            if pdata.get('compaction') is not None:
+                return None, parse_compaction_config(pdata.get('compaction'))
+
+    return None, CompactionConfig()
+
+
+def _resolve_compaction_config_from_context(context: dict[str, Any]) -> CompactionConfig:
+    """Resolve CompactionConfig from execution context, falling back to persona files on disk."""
+    raw_cfg = context.get('compaction_config')
+    if raw_cfg is not None:
+        return parse_compaction_config(raw_cfg)
+    persona_obj = context.get('persona')
+    if isinstance(persona_obj, Persona) and persona_obj.compaction is not None:
+        return persona_obj.compaction
+    persona_dir = context.get('persona_dir')
+    if persona_dir:
+        _, loaded_cfg = load_persona_introspection_context(Path(persona_dir))
+        return loaded_cfg
+    return CompactionConfig()
+
+
+def _build_persona_guidance(persona_obj: Persona | None, compaction_cfg: CompactionConfig) -> str:
+    """Build persona-owned guidance block from identity, custom prompt, reflection criteria, and principles."""
+    sections: list[str] = []
+    if persona_obj is not None:
+        sections.append(f'Persona: {persona_obj.name}\nPrimary Directive: {persona_obj.aleph}')
+        if persona_obj.principles:
+            principle_lines: list[str] = []
+            for p in persona_obj.principles:
+                constraints = '; '.join(p.constraints) if p.constraints else p.role
+                principle_lines.append(f'- {p.name}: {constraints}')
+            sections.append('Persona Principles:\n' + '\n'.join(principle_lines))
+
+    if compaction_cfg.prompt:
+        sections.append(f'Persona Introspection Instructions:\n{compaction_cfg.prompt.strip()}')
+
+    if compaction_cfg.reflection_criteria:
+        criteria_lines = '\n'.join(f'- {criterion}' for criterion in compaction_cfg.reflection_criteria)
+        sections.append(f'Persona Reflection Criteria:\n{criteria_lines}')
+
+    return '\n\n'.join(sections)
+
 
 # Core exceptions for persona-centric introspection
 class TamperedStateError(ValueError):
-    """Raised by the Bacon subagent when cryptographic verification fails."""
+    """Raised by IntegrityVerifier when cryptographic verification fails."""
 
 
 class SymmetryError(ValueError):
-    """Raised by the Noether subagent when 'Conservation of Meaning' validation fails."""
+    """Raised by SymmetryValidator when semantic conservation validation fails."""
 
 
-# Pydantic extraction models for GenAI JSON structured generation
+# Pydantic extraction models for structured JSON generation
 class ExtractedNode(BaseModel):
     id: str = Field(..., description='Unique semantic identifier/label for the concept (e.g. sqlite-db, standard-mcp)')
     type: str = Field(
@@ -80,9 +211,9 @@ class ExtractedGraph(BaseModel):
     edges: list[ExtractedEdge] = Field(default_factory=list)
 
 
-# Abstract base class for Introspection Subagents
+# Abstract base class for introspection pipeline stages
 class IntrospectionSubagent(ABC):
-    def __init__(self, name: str, role: str):
+    def __init__(self, name: str = 'IntrospectionSubagent', role: str = 'Introspection Stage'):
         self.name = name
         self.role = role
 
@@ -96,11 +227,11 @@ class IntrospectionSubagent(ABC):
 
 class IntegrityVerifier(IntrospectionSubagent):
     """
-    1. Ingestion & Verification (Integrity Mechanism / Bacon Policy)
-    Runs Content-Hash checks on active L1 files, loads payloads, and raises TamperedStateError on mismatch.
+    1. Ingestion & Verification
+    Runs content-hash checks on active L1 files, loads payloads, and raises TamperedStateError on mismatch.
     """
 
-    def __init__(self, name: str = 'IntegrityVerifier', role: str = 'Reality Anchor'):
+    def __init__(self, name: str = 'IntegrityVerifier', role: str = 'Integrity Verifier'):
         super().__init__(name, role)
 
     def run(self, graph: nx.DiGraph, context: dict) -> tuple[nx.DiGraph, dict]:
@@ -136,26 +267,33 @@ class IntegrityVerifier(IntrospectionSubagent):
 
 class OntologyExtractor(IntrospectionSubagent):
     """
-    2. Ontological Extraction (Logic Mechanism / Russell Policy)
-    Uses the Host LLM (via google-genai or MCP sampling) to extract triples and normalizes schemas.
+    2. Ontological Extraction
+    Uses the Host LLM (via configured provider or MCP sampling) to extract typed graph triples
+    guided by the active persona's constitution and compaction configuration.
     """
 
-    def __init__(self, name: str = 'OntologyExtractor', role: str = 'Ontological Logician'):
+    def __init__(self, name: str = 'OntologyExtractor', role: str = 'Ontological Extractor'):
         super().__init__(name, role)
 
-    def run(self, graph: nx.DiGraph, context: dict) -> tuple[nx.DiGraph, dict]:
-        mems = context.get('raw_memories', [])
-        if not mems and not context.get('commit_payload'):
-            return graph, context
+    def _build_extraction_inputs(
+        self,
+        graph: nx.DiGraph,
+        mems: list[Any],
+        context: dict[str, Any],
+        *,
+        step_prompt: str | None = None,
+    ) -> tuple[str, str, str, list[str], list[str], str]:
+        compaction_cfg = _resolve_compaction_config_from_context(context)
+        persona_obj = context.get('persona')
+        if not isinstance(persona_obj, Persona) and context.get('persona_dir'):
+            persona_obj, _ = load_persona_introspection_context(Path(context['persona_dir']))
 
-        # Compile existing graph details for reference/synonym-merging
         existing_nodes_info = ''
         if graph.number_of_nodes() > 0:
             existing_nodes_info = '\nExisting Nodes in Graph:\n' + '\n'.join(
                 [f'- ID: {n}, Type: {d.get("type")}, Content: {d.get("content")}' for n, d in graph.nodes(data=True)]
             )
 
-        # Ingestion payload
         raw_text = '\n\n'.join(
             [
                 f'Memory ID: {m.id}\nTimestamp: {m.timestamp.isoformat()}\nType: {m.type.value}\nContent: {m.content}'
@@ -163,107 +301,168 @@ class OntologyExtractor(IntrospectionSubagent):
             ]
         )
 
-        prompt = f"""
-        You are the Ontological Logician (Russell Subagent) of a cognitive memory system.
-        Analyze the following L1 memories and build/update a semantic Knowledge Graph.
+        canonical_nodes = [nt.value for nt in NodeType]
+        custom_nodes = [nt.strip() for nt in compaction_cfg.ontology.custom_node_types if nt.strip()]
+        allowed_nodes = list(dict.fromkeys(canonical_nodes + custom_nodes))
 
-        {existing_nodes_info}
+        canonical_edges = [et.value for et in EdgeType]
+        custom_edges = [
+            et.strip().lower().replace('-', '_').replace(' ', '_')
+            for et in compaction_cfg.ontology.custom_edge_types
+            if et.strip()
+        ]
+        allowed_edges = list(dict.fromkeys(canonical_edges + custom_edges))
 
-        Input L1 memories:
-        {raw_text}
+        persona_guidance = _build_persona_guidance(persona_obj, compaction_cfg)
+        schema_json = json.dumps(ExtractedGraph.model_json_schema(), indent=2)
 
-        Your Task:
-        1. Extract concepts, decisions, constraints, insights, facts, or dependencies as nodes.
-        2. Resolve synonyms: if a concept matches an existing node or duplicate terms exist,
-           unify them under a single node.
-        3. Standardize node and edge types strictly according to the ontology.
+        prompt_parts = [
+            'You are performing persona-centric L2 memory introspection for a knowledge graph memory engine.',
+            'Analyze the provided L1 memories and produce structured graph updates.',
+        ]
+        if persona_guidance:
+            prompt_parts.append(persona_guidance)
+        if step_prompt:
+            prompt_parts.append(f'Current Chain Step Instructions:\n{step_prompt.strip()}')
+        if existing_nodes_info:
+            prompt_parts.append(existing_nodes_info.strip())
+        prompt_parts.append(f'Input L1 Memories:\n{raw_text}')
+        prompt_parts.append(
+            'Your Task:\n'
+            '1. Extract concepts, decisions, constraints, insights, facts, or dependencies as nodes.\n'
+            '2. Resolve synonyms: if a concept matches an existing node or duplicate terms exist, '
+            'unify them under a single node.\n'
+            '3. Standardize node and edge types according to the allowed ontology.\n'
+            '4. Preserve source attribution by recording input memory IDs in each derived node `sources` array.\n\n'
+            f'Allowed Node Types: {", ".join(allowed_nodes)}\n'
+            f'Allowed Edge Types: {", ".join(allowed_edges)}\n\n'
+            'Relational Mapping Semantics:\n'
+            '- analogy_of: Structural isomorphism across domains '
+            '(A:B :: C:D, e.g., merkle-dag -> git-commit-history).\n'
+            '- metaphor_for: Connects a high-level policy/narrative vehicle to a concrete mechanism/tenor.\n\n'
+            f'Your Output MUST be a raw JSON object matching this schema:\n{schema_json}\n\n'
+            'Do not include markdown wrapper blocks (such as ```json) or any conversational text.\n'
+            'Return only the JSON object.'
+        )
 
-        Allowed Node Types: Concept, Decision, Constraint, Insight, Fact, Dependency,
-        Hypothesis, BoundaryNode, OpenQuestion
-        Allowed Edge Types: refines, contradicts, precedes, depends_on, competes_with,
-        analogy_of, metaphor_for, superseded_by, refuted_by
+        prompt = '\n\n'.join(prompt_parts)
+        return prompt, raw_text, existing_nodes_info, allowed_nodes, allowed_edges, persona_guidance
 
-        Cognitive Mapping Semantics:
-        - analogy_of: Structural isomorphism across domains (A:B :: C:D, e.g., merkle-dag -> git-commit-history).
-        - metaphor_for: Connects a high-level policy/narrative vehicle to a concrete mechanism/tenor
-          (e.g., traveler -> persistent-persona-identity).
+    def _build_delegation_instructions(
+        self,
+        *,
+        raw_text: str,
+        existing_nodes_info: str,
+        allowed_nodes: list[str],
+        allowed_edges: list[str],
+        persona_guidance: str,
+        step_name: str | None = None,
+        step_prompt: str | None = None,
+    ) -> str:
+        from tur._helpers import format_delegation_prompt
 
-        Your Output MUST be a raw JSON object matching this schema:
-        {ExtractedGraph.model_json_schema()}
+        ontological_principles = (
+            '- Canonicalization: Avoid creating duplicate or near-synonymous nodes. '
+            'Check existing L2 nodes and merge/refine where applicable.\n'
+            '- Node ID Conventions: Use concise, lowercase kebab-case identifiers '
+            '(e.g., isolated-workspace-resolution, merkle-state-integrity).\n'
+            '- Attribution (Traceability): Every node derived from a memory MUST list the corresponding '
+            'memory ID in its `sources` array to maintain Merkle auditability.\n'
+            f'- Allowed Node Types: {", ".join(allowed_nodes)}\n'
+            '  - Concept: Fundamental domain entities and core abstract ideas.\n'
+            '  - Decision: Architectural choices and design commitments.\n'
+            '  - Constraint: Boundary conditions, invariants, and negative rules (e.g. MUST NOT).\n'
+            '  - Insight: Lessons learned, deductions, and synthesized principles.\n'
+            '  - Fact: Objective empirical states and verified observations.\n'
+            '  - Dependency: Upstream prerequisites or structural couplings.\n'
+            '  - Hypothesis: Active conjectures or experiments under test.\n'
+            '  - BoundaryNode / OpenQuestion: Perimeter definitions or unresolved inquiries.\n'
+            f'- Allowed Edge Types: {", ".join(allowed_edges)}\n'
+            '  - refines: Specializes another node of the SAME type (e.g., Specific Decision -> Base Decision).\n'
+            '  - contradicts: Marks mutually exclusive claims or competing hypotheses.\n'
+            '  - precedes: Indicates causal or temporal ordering between decisions or facts.\n'
+            '  - depends_on: Explicit prerequisite dependency where node A requires node B.\n'
+            '  - competes_with: Competing alternatives addressing the same problem.\n'
+            '  - analogy_of: Structural isomorphism across domains (A:B :: C:D).\n'
+            '  - metaphor_for: Connects a policy/narrative vehicle to a concrete mechanism/tenor.\n'
+            '  - superseded_by, refuted_by: Temporal or falsification dialectic relations.'
+        )
 
-        Do not include markdown wrapper blocks (such as ```json) or any conversational text.
-        Return only the JSON object.
-        """
+        input_sections: list[tuple[str, str]] = []
+        if persona_guidance:
+            input_sections.append(('Persona Identity & Reflection Criteria', persona_guidance))
+        if step_prompt:
+            input_sections.append((f'Chain Step Instructions ({step_name or "step"})', step_prompt.strip()))
+        input_sections.extend(
+            [
+                ('Ontological Principles & Guidelines', ontological_principles),
+                ('Active L1 Memories to Process', raw_text),
+                ('Existing L2 Graph Nodes (for Synonym Merging & Deduplication)', existing_nodes_info or 'None'),
+            ]
+        )
+
+        title = (
+            f'Ontological Concept Extraction Request (Step: {step_name})'
+            if step_name
+            else 'Ontological Concept Extraction Request'
+        )
+        return format_delegation_prompt(
+            title=title,
+            task_instructions=(
+                'Execute a persona-guided ontological knowledge synthesis pass over the provided L1 memories, '
+                'distilling them into a directed, typed semantic graph (L2 Cognitive Map).'
+            ),
+            input_sections=input_sections,
+            schema=ExtractedGraph,
+            primary_commit_cmd="tur introspect --commit '<JSON_PAYLOAD>'",
+        )
+
+    def _run_test_mode_extraction(self, graph: nx.DiGraph, mems: list[Any]) -> None:
+        for mem in mems:
+            node_id = f'concept-{mem.id[:8]}'
+            graph.add_node(
+                node_id,
+                type='Fact' if mem.type.value == 'fact' else 'Insight',
+                content=mem.content,
+                pinned=False,
+                sources=[mem.id],
+                created_at=mem.timestamp.isoformat(),
+                updated_at=mem.timestamp.isoformat(),
+                confidence=1.0,
+                retrieval_count=0,
+                status='active',
+                embedding_model=mem.embedding_model,
+                embedding_vector=mem.embedding_vector,
+            )
+
+    def _parse_extracted_graph(self, resp_text: str) -> ExtractedGraph:
+        try:
+            return ExtractedGraph.model_validate_json(resp_text)
+        except Exception as e:
+            try:
+                data = json.loads(resp_text)
+                return ExtractedGraph(**data)
+            except Exception:
+                raise ValueError(f'Failed to parse LLM graph output: {e}. Output: {resp_text}') from e
+
+    def run(self, graph: nx.DiGraph, context: dict) -> tuple[nx.DiGraph, dict]:
+        mems = context.get('raw_memories', [])
+        if not mems and not context.get('commit_payload'):
+            return graph, context
+
+        prompt, raw_text, existing_nodes_info, allowed_nodes, allowed_edges, persona_guidance = (
+            self._build_extraction_inputs(graph, mems, context)
+        )
 
         mcp_context = context.get('mcp_context')
         api_key = os.environ.get('TUR_LLM_API_KEY') or os.environ.get('GEMINI_API_KEY')
 
-        # Test mode fallback for mock test suites
+        # Test mode fallback for offline test suites
         if mcp_context is None and not api_key and context.get('test_mode'):
-            for mem in mems:
-                node_id = f'concept-{mem.id[:8]}'
-                graph.add_node(
-                    node_id,
-                    type='Fact' if mem.type.value == 'fact' else 'Insight',
-                    content=mem.content,
-                    pinned=False,
-                    sources=[mem.id],
-                    created_at=mem.timestamp.isoformat(),
-                    updated_at=mem.timestamp.isoformat(),
-                    confidence=1.0,
-                    retrieval_count=0,
-                    status='active',
-                    embedding_model=mem.embedding_model,
-                    embedding_vector=mem.embedding_vector,
-                )
+            self._run_test_mode_extraction(graph, mems)
             return graph, context
 
-        def build_delegation_instructions() -> str:
-            from tur._helpers import format_delegation_prompt
-
-            ontological_principles = (
-                '- Canonicalization: Avoid creating duplicate or near-synonymous nodes. '
-                'Check existing L2 nodes and merge/refine where applicable.\n'
-                '- Node ID Conventions: Use concise, lowercase kebab-case identifiers '
-                '(e.g., isolated-workspace-resolution, merkle-state-integrity).\n'
-                '- Attribution (Traceability): Every node derived from a memory MUST list the corresponding '
-                'memory ID in its `sources` array to maintain Merkle auditability.\n'
-                '- Categorical Node Types:\n'
-                '  - Concept: Fundamental domain entities and core abstract ideas.\n'
-                '  - Decision: Architectural choices and design commitments.\n'
-                '  - Constraint: Boundary conditions, invariants, and negative rules (e.g. MUST NOT).\n'
-                '  - Insight: Lessons learned, deductions, and synthesized principles.\n'
-                '  - Fact: Objective empirical states and verified observations.\n'
-                '  - Dependency: Upstream prerequisites or structural couplings.\n'
-                '  - Hypothesis: Active conjectures or experiments under test.\n'
-                '  - BoundaryNode / OpenQuestion: Perimeter definitions or unresolved inquiries.\n'
-                '- Relational Edge Signatures:\n'
-                '  - refines: Specializes another node of the SAME type (e.g., Specific Decision -> Base Decision).\n'
-                '  - contradicts: Marks mutually exclusive claims or competing hypotheses.\n'
-                '  - precedes: Indicates causal or temporal ordering between decisions or facts.\n'
-                '  - depends_on: Explicit prerequisite dependency where node A requires node B.\n'
-                '  - competes_with: Competing alternatives addressing the same problem.\n'
-                '  - analogy_of: Structural isomorphism across domains (A:B :: C:D).\n'
-                '  - metaphor_for: Connects a policy/narrative vehicle to a concrete mechanism/tenor.\n'
-                '  - superseded_by, refuted_by: Temporal or falsification dialectic relations.'
-            )
-
-            return format_delegation_prompt(
-                title='Ontological Concept Extraction Request',
-                task_instructions=(
-                    'Execute an ontological knowledge synthesis pass over the provided L1 memories, '
-                    'distilling them into a directed, typed semantic graph (L2 Cognitive Map).'
-                ),
-                input_sections=[
-                    ('Ontological Principles & Guidelines', ontological_principles),
-                    ('Active L1 Memories to Process', raw_text),
-                    ('Existing L2 Graph Nodes (for Synonym Merging & Deduplication)', existing_nodes_info or 'None'),
-                ],
-                schema=ExtractedGraph,
-                primary_commit_cmd="tur introspect --commit '<JSON_PAYLOAD>'",
-            )
-
-        from tur._helpers import parse_multi_json_payloads
+        from tur._helpers import parse_multi_json_payloads, require_inference
 
         if context.get('commit_payload'):
             payload = context['commit_payload']
@@ -276,53 +475,35 @@ class OntologyExtractor(IntrospectionSubagent):
                 graph, context = self._merge_extracted_graph(graph, extracted, context)
             return graph, context
 
-        from tur._helpers import require_inference
-
         model = context.get('model', 'gemini-3.1-pro-preview')
 
         resp_text = require_inference(
             prompt=prompt,
             ctx=mcp_context,
-            task_description='council introspection extraction',
-            delegation_instructions_builder=build_delegation_instructions,
+            task_description='persona introspection extraction',
+            delegation_instructions_builder=lambda: self._build_delegation_instructions(
+                raw_text=raw_text,
+                existing_nodes_info=existing_nodes_info,
+                allowed_nodes=allowed_nodes,
+                allowed_edges=allowed_edges,
+                persona_guidance=persona_guidance,
+            ),
             model=model,
             response_schema=ExtractedGraph.model_json_schema(),
         )
 
-        try:
-            extracted = ExtractedGraph.model_validate_json(resp_text)
-        except Exception as e:
-            # Fallback to manual parsing if Pydantic validation of LLM output fails
-            try:
-                data = json.loads(resp_text)
-                extracted = ExtractedGraph(**data)
-            except Exception:
-                raise ValueError(f'Failed to parse LLM graph output: {e}. Output: {resp_text}')
-
+        extracted = self._parse_extracted_graph(resp_text)
         return self._merge_extracted_graph(graph, extracted, context)
 
     def _merge_extracted_graph(
         self, graph: nx.DiGraph, extracted: ExtractedGraph, context: dict
     ) -> tuple[nx.DiGraph, dict]:
-        # Custom edge types from persona configuration
-        custom_edge_types: set[str] = set()
-        compaction_cfg = context.get('compaction_config')
-        if not compaction_cfg and context.get('persona_dir'):
-            persona_yaml_path = Path(context['persona_dir']) / 'persona.yaml'
-            if persona_yaml_path.exists():
-                with contextlib.suppress(Exception):
-                    with open(persona_yaml_path, encoding='utf-8') as f:
-                        pdata: dict[str, Any] = yaml_safe_load(f) or {}
-                    compaction_cfg = pdata.get('compaction')
-
-        if isinstance(compaction_cfg, dict):
-            ontology_cfg = compaction_cfg.get('ontology', {})
-            if isinstance(ontology_cfg, dict):
-                declared_custom = ontology_cfg.get('custom_edge_types', [])
-                if isinstance(declared_custom, list):
-                    custom_edge_types = {
-                        str(e).strip().lower().replace('-', '_').replace(' ', '_') for e in declared_custom
-                    }
+        compaction_cfg = _resolve_compaction_config_from_context(context)
+        custom_edge_types = {
+            str(e).strip().lower().replace('-', '_').replace(' ', '_')
+            for e in compaction_cfg.ontology.custom_edge_types
+            if str(e).strip()
+        }
 
         canonical_edge_values = {e.value for e in EdgeType}
         allowed_edge_types = canonical_edge_values | custom_edge_types
@@ -343,6 +524,10 @@ class OntologyExtractor(IntrospectionSubagent):
             'competes': EdgeType.COMPETES_WITH.value,
         }
         node_type_lookup: dict[str, str] = {nt.value.lower(): nt.value for nt in NodeType}
+        for custom_nt in compaction_cfg.ontology.custom_node_types:
+            cleaned = custom_nt.strip()
+            if cleaned and cleaned.lower() not in node_type_lookup:
+                node_type_lookup[cleaned.lower()] = cleaned
 
         # Update NetworkX Graph based on extraction
         # Merge new nodes and consolidate synonyms
@@ -434,13 +619,94 @@ class OntologyExtractor(IntrospectionSubagent):
         return graph, context
 
 
+class PromptChainStage(IntrospectionSubagent):
+    """
+    Executes a single persona-defined prompt step within the `chain` introspection strategy.
+    """
+
+    def __init__(
+        self,
+        step: PromptChainStep,
+        step_index: int,
+        total_steps: int,
+        extractor: OntologyExtractor | None = None,
+    ):
+        super().__init__(name=f'PromptChainStage:{step.name}', role='Prompt Chain Stage')
+        self.step = step
+        self.step_index = step_index
+        self.total_steps = total_steps
+        self.description = (
+            step.description or f"Executing prompt chain step '{step.name}' ({step_index}/{total_steps})..."
+        )
+        self.extractor = extractor or OntologyExtractor()
+
+    def run(self, graph: nx.DiGraph, context: dict) -> tuple[nx.DiGraph, dict]:
+        mems = context.get('raw_memories', [])
+        if not mems and not context.get('commit_payload'):
+            return graph, context
+
+        executed_steps: list[str] = context.setdefault('executed_chain_steps', [])
+        mcp_context = context.get('mcp_context')
+        api_key = os.environ.get('TUR_LLM_API_KEY') or os.environ.get('GEMINI_API_KEY')
+
+        # Test mode fallback for offline test suites
+        if mcp_context is None and not api_key and context.get('test_mode'):
+            if self.step_index == 1:
+                self.extractor._run_test_mode_extraction(graph, mems)
+            executed_steps.append(self.step.name)
+            return graph, context
+
+        from tur._helpers import parse_multi_json_payloads, require_inference
+
+        if context.get('commit_payload'):
+            if not context.get('commit_payload_consumed'):
+                payload = context['commit_payload']
+                if isinstance(payload, ExtractedGraph):
+                    graph, context = self.extractor._merge_extracted_graph(graph, payload, context)
+                else:
+                    payloads = parse_multi_json_payloads(payload)
+                    for p in payloads:
+                        extracted = ExtractedGraph(**p)
+                        graph, context = self.extractor._merge_extracted_graph(graph, extracted, context)
+                context['commit_payload_consumed'] = True
+            executed_steps.append(self.step.name)
+            return graph, context
+
+        prompt, raw_text, existing_nodes_info, allowed_nodes, allowed_edges, persona_guidance = (
+            self.extractor._build_extraction_inputs(graph, mems, context, step_prompt=self.step.prompt)
+        )
+
+        model = context.get('model', 'gemini-3.1-pro-preview')
+        resp_text = require_inference(
+            prompt=prompt,
+            ctx=mcp_context,
+            task_description=f'persona introspection chain step: {self.step.name}',
+            delegation_instructions_builder=lambda: self.extractor._build_delegation_instructions(
+                raw_text=raw_text,
+                existing_nodes_info=existing_nodes_info,
+                allowed_nodes=allowed_nodes,
+                allowed_edges=allowed_edges,
+                persona_guidance=persona_guidance,
+                step_name=self.step.name,
+                step_prompt=self.step.prompt,
+            ),
+            model=model,
+            response_schema=ExtractedGraph.model_json_schema(),
+        )
+
+        extracted = self.extractor._parse_extracted_graph(resp_text)
+        graph, context = self.extractor._merge_extracted_graph(graph, extracted, context)
+        executed_steps.append(self.step.name)
+        return graph, context
+
+
 class TruthMaintenanceEngine(IntrospectionSubagent):
     """
-    3. Belief Revision / TMS Conflict (Truth Maintenance Mechanism / Popper Policy)
+    3. Belief Revision / Truth Maintenance System
     Runs a Truth Maintenance System (TMS) to propagate confidence decay down dependencies.
     """
 
-    def __init__(self, name: str = 'TruthMaintenanceEngine', role: str = 'Skeptical Arbitrator'):
+    def __init__(self, name: str = 'TruthMaintenanceEngine', role: str = 'Truth Maintenance Engine'):
         super().__init__(name, role)
 
     def _resolve_conflicts(self, graph: nx.DiGraph):
@@ -526,11 +792,11 @@ class TruthMaintenanceEngine(IntrospectionSubagent):
 
 class SymmetryValidator(IntrospectionSubagent):
     """
-    4. Symmetry Check (Symmetry Conservation Mechanism / Noether Policy)
-    Ensures "Conservation of Meaning". Validates that active decisions are not lost in graph compaction.
+    4. Semantic Conservation Validator
+    Validates that active axioms and facts are preserved in L2 graph transitions.
     """
 
-    def __init__(self, name: str = 'SymmetryValidator', role: str = 'Symmetry Meta-Validator'):
+    def __init__(self, name: str = 'SymmetryValidator', role: str = 'Semantic Conservation Validator'):
         super().__init__(name, role)
 
     def run(self, graph: nx.DiGraph, context: dict) -> tuple[nx.DiGraph, dict]:
@@ -554,11 +820,11 @@ class SymmetryValidator(IntrospectionSubagent):
 
 class NoveltyExplorer(IntrospectionSubagent):
     """
-    5. Structural Explorer (Curiosity Mechanism / Explorer Policy)
-    Bridges gaps, maps alternative Hypothesis designs, and identifies OpenQuestion nodes.
+    5. Structural Explorer
+    Bridges disconnected graph components and records OpenQuestion nodes for structural holes.
     """
 
-    def __init__(self, name: str = 'NoveltyExplorer', role: str = 'Conceptual Explorer'):
+    def __init__(self, name: str = 'NoveltyExplorer', role: str = 'Structural Explorer'):
         super().__init__(name, role)
 
     def run(self, graph: nx.DiGraph, context: dict) -> tuple[nx.DiGraph, dict]:
@@ -593,11 +859,11 @@ class NoveltyExplorer(IntrospectionSubagent):
 
 class HebbianGraphDecayer(IntrospectionSubagent):
     """
-    6. Hebbian Decay & Pruning (Information Decay Mechanism / Shannon Policy)
-    Prunes low-activation nodes based on interaction turn count logs, protecting pinned core principles.
+    6. Hebbian Decay & Pruning
+    Decays and archives low-activation nodes based on retrieval access logs while protecting pinned constraints.
     """
 
-    def __init__(self, name: str = 'HebbianGraphDecayer', role: str = 'Entropy Manager'):
+    def __init__(self, name: str = 'HebbianGraphDecayer', role: str = 'Graph Decay Engine'):
         super().__init__(name, role)
 
     def run(self, graph: nx.DiGraph, context: dict) -> tuple[nx.DiGraph, dict]:
@@ -647,11 +913,11 @@ class HebbianGraphDecayer(IntrospectionSubagent):
 
 class BoundaryEnforcer(IntrospectionSubagent):
     """
-    7. Validation & Safety Sandbox (Boundary Mechanism / Golem Policy)
-    Checks UUID/schema validity and writes files atomically.
+    7. Validation & Containment Sandbox
+    Validates node identifiers against path traversal before graph persistence.
     """
 
-    def __init__(self, name: str = 'BoundaryEnforcer', role: str = 'Containment Subagent'):
+    def __init__(self, name: str = 'BoundaryEnforcer', role: str = 'Boundary Enforcer'):
         super().__init__(name, role)
 
     def run(self, graph: nx.DiGraph, context: dict) -> tuple[nx.DiGraph, dict]:
@@ -664,11 +930,11 @@ class BoundaryEnforcer(IntrospectionSubagent):
 
 class ClarityDistiller(IntrospectionSubagent):
     """
-    8. Clarity & Simplification (Clarity Mechanism / Feynman Policy)
-    Audits the Knowledge Graph for readability.
+    8. Clarity & Simplification
+    Audits the Knowledge Graph for readability and formatting consistency.
     """
 
-    def __init__(self, name: str = 'ClarityDistiller', role: str = 'Clarity Auditor'):
+    def __init__(self, name: str = 'ClarityDistiller', role: str = 'Clarity Distiller'):
         super().__init__(name, role)
 
     def run(self, graph: nx.DiGraph, context: dict) -> tuple[nx.DiGraph, dict]:
@@ -677,11 +943,11 @@ class ClarityDistiller(IntrospectionSubagent):
 
 class GraphPruner(IntrospectionSubagent):
     """
-    9. Harmony & Lock Guards (Harmony Mechanism / Steward Policy)
-    Enforces read-only recall queries and fallback compile routes.
+    9. Graph Finalizer & Lock Guard
+    Marks introspection completion and ensures safe read-only fallback semantics.
     """
 
-    def __init__(self, name: str = 'GraphPruner', role: str = 'Swarm Harmony'):
+    def __init__(self, name: str = 'GraphPruner', role: str = 'Graph Finalizer'):
         super().__init__(name, role)
 
     def run(self, graph: nx.DiGraph, context: dict) -> tuple[nx.DiGraph, dict]:
@@ -689,14 +955,66 @@ class GraphPruner(IntrospectionSubagent):
         return graph, context
 
 
-# Introspection Assembly Coordinator
+SUBAGENT_REGISTRY: dict[str, type[IntrospectionSubagent]] = {
+    'IntegrityVerifier': IntegrityVerifier,
+    'OntologyExtractor': OntologyExtractor,
+    'TruthMaintenanceEngine': TruthMaintenanceEngine,
+    'SymmetryValidator': SymmetryValidator,
+    'NoveltyExplorer': NoveltyExplorer,
+    'HebbianGraphDecayer': HebbianGraphDecayer,
+    'BoundaryEnforcer': BoundaryEnforcer,
+    'ClarityDistiller': ClarityDistiller,
+    'GraphPruner': GraphPruner,
+}
+
+DEFAULT_ASSEMBLY_STAGES: tuple[str, ...] = tuple(SUBAGENT_REGISTRY.keys())
+
+
+def _instantiate_stage_by_name(stage_name: str) -> IntrospectionSubagent:
+    cls = SUBAGENT_REGISTRY.get(stage_name)
+    if cls is None:
+        valid = ', '.join(DEFAULT_ASSEMBLY_STAGES)
+        raise ValueError(f"Unknown introspection stage '{stage_name}'. Valid built-in stages: {valid}.")
+    return cls()
+
+
+# Introspection Strategy Coordinator
 class IntrospectionAssembly:
-    def __init__(self, config: dict | None = None):
-        self.agents = []
-        if config and 'subagents' in config:
+    def __init__(
+        self,
+        config: CompactionConfig | dict[str, Any] | None = None,
+        *,
+        strategy: str | IntrospectionStrategy | None = None,
+        monolithic: bool = False,
+    ):
+        self.config: CompactionConfig = parse_compaction_config(config)
+        self.strategy: IntrospectionStrategy = resolve_introspection_strategy(
+            self.config, strategy=strategy, monolithic=monolithic
+        )
+        self.agents: list[IntrospectionSubagent] = self._build_pipeline()
+
+    def _build_pipeline(self) -> list[IntrospectionSubagent]:
+        if self.strategy == IntrospectionStrategy.MONOLITHIC:
+            return [
+                IntegrityVerifier(),
+                OntologyExtractor(),
+                BoundaryEnforcer(),
+            ]
+
+        if self.strategy == IntrospectionStrategy.CHAIN:
+            steps = tuple(self.config.steps) if self.config.steps else DEFAULT_CHAIN_STEPS
+            extractor = OntologyExtractor()
+            chain_stages: list[IntrospectionSubagent] = [
+                PromptChainStage(step, idx, len(steps), extractor=extractor) for idx, step in enumerate(steps, 1)
+            ]
+            return [IntegrityVerifier(), *chain_stages, BoundaryEnforcer()]
+
+        # Strategy: ASSEMBLY
+        agents: list[IntrospectionSubagent] = []
+        if self.config.subagents:
             import importlib
 
-            for agent_cfg in config['subagents']:
+            for agent_cfg in self.config.subagents:
                 class_path = agent_cfg.get('class')
                 if class_path:
                     try:
@@ -705,22 +1023,19 @@ class IntrospectionAssembly:
                             module_path = 'tur.memory.introspection'
                         module = importlib.import_module(module_path)
                         agent_cls = getattr(module, class_name)
-                        self.agents.append(agent_cls())
+                        agents.append(agent_cls())
                     except Exception as e:
                         raise ImportError(f'Failed to load compaction subagent {class_path}: {e}') from e
+                elif agent_cfg.get('name'):
+                    agents.append(_instantiate_stage_by_name(str(agent_cfg['name'])))
+        elif self.config.stages:
+            for stage_name in self.config.stages:
+                agents.append(_instantiate_stage_by_name(stage_name))
 
-        if not self.agents:
-            self.agents = [
-                IntegrityVerifier(),
-                OntologyExtractor(),
-                TruthMaintenanceEngine(),
-                SymmetryValidator(),
-                NoveltyExplorer(),
-                HebbianGraphDecayer(),
-                BoundaryEnforcer(),
-                ClarityDistiller(),
-                GraphPruner(),
-            ]
+        if not agents:
+            agents = [_instantiate_stage_by_name(stage_name) for stage_name in DEFAULT_ASSEMBLY_STAGES]
+
+        return agents
 
     def execute(
         self,
@@ -728,12 +1043,16 @@ class IntrospectionAssembly:
         context: dict,
         progress_callback: ProgressCallback | None = None,
     ) -> tuple[nx.DiGraph, dict]:
+        context['introspection_strategy'] = self.strategy.value
         total = len(self.agents)
         for i, agent in enumerate(self.agents, 1):
-            desc = STAGE_DESCRIPTIONS.get(agent.name, f'Executing {agent.name}...')
+            desc = getattr(agent, 'description', None) or STAGE_DESCRIPTIONS.get(
+                agent.name, f'Executing {agent.name}...'
+            )
             if progress_callback:
                 progress_callback(i, total, desc)
             graph, context = agent.run(graph, context)
+        context['introspection_completed'] = True
         return graph, context
 
 
@@ -975,10 +1294,13 @@ def run_introspection(
     mcp_context: Any = None,
     commit_payload: str | ExtractedGraph | dict | list[str] | None = None,
     progress_callback: ProgressCallback | None = None,
+    strategy: str | IntrospectionStrategy | None = None,
+    monolithic: bool = False,
 ) -> nx.DiGraph:
     """
-    Core entrypoint to run the introspection compaction loop.
-    Loads L1, executes the Council Assembly, saves L2 Graph, and moves consolidated L1s.
+    Core entrypoint to run persona-centric L2 memory introspection.
+    Loads L1 memories and persona compaction config, executes the configured strategy
+    (monolithic, chain, or assembly), persists the L2 graph atomically, and subsumes L1 files.
     """
     compaction_lock = persona_dir / '.locks' / 'compaction.lock'
     with state_lock(compaction_lock, timeout=HEAVY_LOCK_TIMEOUT_SECONDS):
@@ -989,8 +1311,14 @@ def run_introspection(
         if graph is None:
             graph = nx.DiGraph()
 
-        context = {
+        persona_obj, compaction_config = load_persona_introspection_context(persona_dir)
+        assembly = IntrospectionAssembly(compaction_config, strategy=strategy, monolithic=monolithic)
+
+        context: dict[str, Any] = {
             'persona_dir': persona_dir,
+            'persona': persona_obj,
+            'compaction_config': compaction_config,
+            'introspection_strategy': assembly.strategy.value,
             'bootstrap': bootstrap or (not kg_path.exists() and not (persona_dir / 'concepts').exists()),
             'model': model,
             'test_mode': test_mode,
@@ -998,21 +1326,10 @@ def run_introspection(
             'commit_payload': commit_payload,
         }
 
-        # Load compaction configuration from persona.yaml
-        persona_yaml_path = persona_dir / 'persona.yaml'
-        compaction_config = None
-        if persona_yaml_path.exists():
-            with contextlib.suppress(Exception), open(persona_yaml_path, encoding='utf-8') as f:
-                persona_data: dict = yaml_safe_load(f) or {}
-                compaction_config = persona_data.get('compaction')
-
-        context['compaction_config'] = compaction_config
-
-        # Run subagent assembly
-        assembly = IntrospectionAssembly(compaction_config)
         graph, context = assembly.execute(graph, context, progress_callback=progress_callback)
+        graph.graph['introspection_strategy'] = assembly.strategy.value
 
-        # Save L2 Graph Atomically (Maharal constraint)
+        # Persist L2 graph atomically
         kg_temp_fd, kg_temp_path = tempfile.mkstemp(dir=persona_dir, prefix='kg.tmp.')
         try:
             graph_data = nx.node_link_data(graph)
@@ -1030,14 +1347,14 @@ def run_introspection(
                 os.remove(kg_temp_path)
             raise
 
-        # Golem's Seal: lock L2 file permissions to read-only
+        # Lock L2 file permissions to read-only
         with contextlib.suppress(Exception):
             os.chmod(kg_path, stat.S_IRUSR)
 
-        # Save L2 Graph as OKF files
+        # Save L2 graph as OKF markdown files
         save_l2_graph_to_okf(graph, persona_dir)
 
-        # Compaction Handoff: move subsumed L1 files
+        # Compaction handoff: move subsumed L1 files
         memory_manager = MemoryManager(base_dir=persona_dir)
         raw_mems = context.get('raw_memories', [])
         for mem in raw_mems:

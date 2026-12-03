@@ -1,8 +1,8 @@
 ---
 title: "EP-0119: Persona-Centric Introspection Architecture"
-description: "Formalizes a collaborative, multi-agent pipeline for persona-driven deductive memory compaction. Status: Accepted — Persona-Centric Introspection Architecture."
+description: "Formalizes persona-owned deductive memory introspection with configurable monolithic, prompt-chain, and subagent-assembly strategies."
 icon: lucide/users
-status: accepted
+status: implemented
 ---
 
 # EP-0119: Persona-Centric Introspection Architecture
@@ -12,18 +12,18 @@ status: accepted
 | **EP**      | 0119                                       |
 | **Title**   | Persona-Centric Introspection Architecture |
 | **Author**  | The Architect & Ariel                      |
-| **Status**  | Accepted                                   |
+| **Status**  | Implemented                                |
 | **Type**    | Standards Track                            |
 | **Created** | 2026-06-08                                 |
-| **Updated** | 2026-08-18                                 |
+| **Updated** | 2026-12-03                                 |
 
 ## Abstract
 
 > [!IMPORTANT]
-> **Status: Accepted.** This EP has been accepted following resolution of the philosophical tension regarding
-persona-agnosticism.
-> Introspection is formalized as a persona-centric capability where the execution strategy (single prompt, prompt chain,
-or multi-subagent assembly) is owned and configured by the persona (`persona.yaml`).
+> **Status: Implemented.** Introspection is implemented as a persona-owned capability configured via
+> `CONSTITUTION.md` frontmatter (preferred) or legacy `persona.yaml` (`compaction` block), supporting
+> `monolithic`, `chain`, and opt-in `assembly` execution strategies, per-persona prompt and reflection criteria
+> injection, custom ontology types, runtime CLI/MCP overrides, and `tur-adm persona introspection` management.
 
 
 > [!WARNING]
@@ -192,30 +192,33 @@ Upon successful completion of the assembly pipeline:
 
 ## Reference Implementation
 
-Each subagent is implemented as a class inheriting from `CouncilSubagent`:
+The persona-centric introspection engine is implemented in `src/tur/models.py` and `src/tur/memory/introspection.py`,
+strictly enforcing the **Policy vs. Mechanism** boundary (functional computer-science symbols in core code; persona
+identity, prompts, and reflection criteria injected from `CONSTITUTION.md` or legacy `persona.yaml`):
 
-```python
-class CouncilSubagent(ABC):
-    def __init__(self, name: str):
-        self.name = name
-
-    @abstractmethod
-    def run(self, graph: nx.DiGraph, context: dict) -> tuple[nx.DiGraph, dict]:
-        pass
-```
-
-The orchestrator executes the pipeline sequentially:
-
-```python
-class MeditationAssembly:
-    def __init__(self, agents: list[CouncilSubagent]):
-        self.agents = agents
-
-    def execute(self, graph: nx.DiGraph, context: dict) -> tuple[nx.DiGraph, dict]:
-        for agent in self.agents:
-            graph, context = agent.run(graph, context)
-        return graph, context
-```
+* **Configuration Schema (`src/tur/models.py`):**
+  * `IntrospectionStrategy` (`StrEnum`): `monolithic`, `chain`, `assembly`.
+  * `PromptChainStep`: `name`, `prompt`, optional `description`.
+  * `OntologyConfig`: `custom_edge_types`, `custom_node_types`.
+  * `CompactionConfig`: bound to `Persona.compaction`, supporting `strategy`, `prompt`, `reflection_criteria`,
+    `steps`, `stages`, `subagents`, and `ontology`.
+* **Execution Engine (`src/tur/memory/introspection.py`):**
+  * `IntrospectionSubagent` abstract base class with `SUBAGENT_REGISTRY` (`IntegrityVerifier`, `OntologyExtractor`,
+    `TruthMaintenanceEngine`, `SymmetryValidator`, `NoveltyExplorer`, `HebbianGraphDecayer`, `BoundaryEnforcer`,
+    `ClarityDistiller`, `GraphPruner`).
+  * `PromptChainStage` executes ordered persona-defined `PromptChainStep` passes for the `chain` strategy.
+  * `IntrospectionAssembly(config, strategy=..., monolithic=...)` builds the stage pipeline dynamically:
+    * `monolithic`: `IntegrityVerifier -> OntologyExtractor -> BoundaryEnforcer` (3 stages).
+    * `chain`: `IntegrityVerifier -> PromptChainStage(1..N) -> BoundaryEnforcer`.
+    * `assembly`: opt-in `stages` / `subagents` list, or canonical 9-stage default when unspecified.
+  * `load_persona_introspection_context(persona_dir)` reads `CONSTITUTION.md` first with `persona.yaml` fallback.
+  * `run_introspection(..., strategy=None, monolithic=False)` accepts per-run strategy overrides, injects persona
+    guidance and custom ontology types into extraction and delegation prompts, reports dynamic progress totals,
+    persists `knowledge_graph.yaml` and OKF files atomically, and subsumes processed L1 memories.
+* **CLI & MCP Interfaces:**
+  * `tur introspect [--monolithic | --strategy <monolithic|chain|assembly>]` (`src/tur/cli/agent.py`).
+  * `tur-adm persona introspection [IDENTIFIER] [--strategy ...] [--stage ...] [--prompt ...] [--criterion ...] [--custom-edge-type ...] [--custom-node-type ...] [--reset]` and strategy display in `tur-adm persona view` (`src/tur/cli/admin.py`).
+  * MCP `introspect(bootstrap=False, strategy=None, monolithic=False)` (`src/tur/mcp_server.py`).
 
 ## Resolved Architectural Decision (2026-08-18)
 
@@ -224,16 +227,26 @@ Introspection**:
 
 1. **Persona-Owned Execution**: Introspection (`introspect`) is fundamentally driven by the persona's own identity,
    directives, and prompts. The choice of execution engine (monolithic prompt, prompt chain sequence, or multi-subagent
-   pipeline) is configured at the persona level (`persona.yaml`).
-2. **Subagents as Opt-In Tooling**: Spawning subagents (such as the Council of Giants pipeline) is an opt-in capability
-   configured per persona during creation, configuration, or administration (via `tur-adm`), rather than a
-   framework-wide mandatory pipeline.
+   pipeline) is configured at the persona level (`CONSTITUTION.md` / `persona.yaml`).
+2. **Subagents as Opt-In Tooling**: Spawning subagents (such as the 9-stage assembly pipeline) is an opt-in capability
+   configured per persona during creation, configuration, or administration (via `tur-adm persona introspection`),
+   rather than a framework-wide mandatory pipeline.
 3. **Framework Responsibility**: The core `tur` framework provides the generic introspection runner, OKF Markdown graph
    persistence, and subagent orchestration abstractions. The persona provides the prompts, reflection criteria, and
    subagent selection.
 
 ## Change Log
 
+* **2026-12-03:**
+    * **Status changed from Accepted to Implemented.**
+    * Added typed `IntrospectionStrategy`, `PromptChainStep`, `OntologyConfig`, and `CompactionConfig` models in
+      `src/tur/models.py` bound to `Persona.compaction` with `CONSTITUTION.md` YAML frontmatter round-tripping.
+    * Refactored `src/tur/memory/introspection.py` to load persona identity and compaction configuration from
+      `CONSTITUTION.md` (with `persona.yaml` fallback), inject persona prompts/criteria/custom ontology types, remove
+      hardcoded anthropomorphic subagent prompt strings, add `PromptChainStage` and `SUBAGENT_REGISTRY`, and support
+      `monolithic`, `chain`, and configurable `assembly` strategies with dynamic progress totals.
+    * Added `--monolithic` and `--strategy` overrides to `tur introspect` and MCP `introspect`, and added human-gated
+      `tur-adm persona introspection` plus strategy visibility in `tur-adm persona view`.
 * **2026-08-22:**
     * **Ontological Concept Extraction Specification**: Defined rich ontological extraction principles
       (canonicalization, lowercase kebab-case IDs, Noether attribution in `sources`, categorical node taxonomy, and

@@ -154,14 +154,24 @@ tur sleep --commit 'chunks/*.json'
 
 ### 5. Deductive Memory Introspection (`introspect`)
 
-**The Cognitive Map:** Compiles linear L1 memories into a topological, typed semantic graph (L2 OKF knowledge graph).
+**The Cognitive Map:** Compiles linear L1 memories into a topological, typed semantic graph (L2 OKF knowledge graph)
+using the active persona's configured introspection strategy (`monolithic`, `chain`, or `assembly`).
 
 ```shell
-# Run ontological extraction across all active memories:
+# Run introspection across all active memories using the persona's configured strategy:
 tur introspect --all
 
-# Or commit synthesized graph payload from external harness delegation:
+# Override the strategy for a single run:
+tur introspect --all --monolithic
+tur introspect --all --strategy chain
+
+# Or commit a synthesized graph payload from external harness delegation:
 tur introspect --commit '<EXTRACTED_GRAPH_JSON>'
+
+# Inspect or configure a persona's introspection strategy, stages, prompts, and ontology (human-only):
+tur-adm persona introspection Ariel
+tur-adm persona introspection Ariel --strategy monolithic --prompt "Prioritize concrete invariants."
+tur-adm persona introspection Ariel --strategy assembly --stage IntegrityVerifier --stage OntologyExtractor --stage BoundaryEnforcer
 ```
 
 ### 6. Running as an MCP Server (`tur-mcp`)

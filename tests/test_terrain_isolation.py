@@ -273,4 +273,4 @@ def test_multi_payload_json_delegation(setup_two_repos, monkeypatch, tmp_path):
 
     res_intro = runner.invoke(agent_app, ['introspect', '--commit', g_chunk1, '--commit', g_chunk2])
     assert res_intro.exit_code == 0
-    assert 'Introspection Assembly completed successfully.' in res_intro.output
+    assert 'Introspection (assembly) completed successfully.' in res_intro.output

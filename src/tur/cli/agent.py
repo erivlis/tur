@@ -4,6 +4,7 @@ import os
 import sys
 from datetime import datetime
 from pathlib import Path
+from typing import Annotated
 from uuid import UUID, uuid4
 
 import typer
@@ -32,6 +33,8 @@ from tur.memory import (
     format_diff_json,
     format_diff_terminal,
     format_graph_as_mermaid,
+    load_persona_introspection_context,
+    resolve_introspection_strategy,
     run_introspection,
     topological_recall,
 )
@@ -1453,34 +1456,56 @@ def verify(
 
 @app.command()
 def introspect(
-    identifier: str | None = typer.Argument(None, help=HELP_PERSONA_ARG),
-    all: bool = typer.Option(
-        False, '--all', help='Force bootstrap compilation from scratch (loads active and subsumed).'
-    ),
-    visualize: bool = typer.Option(
-        False, '--visualize', help='Output a Mermaid representation of the Knowledge Graph.'
-    ),
-    model: str = typer.Option(
-        'gemini-3.1-pro-preview', help='The model to use for extraction (MCP sampling emulator).'
-    ),
-    commit: list[str] | None = typer.Option(
-        None,
-        '--commit',
-        help='Structured JSON payload(s), file path(s), or glob(s) containing ExtractedGraph(s) to commit.',
-    ),
-    test_mode: bool = typer.Option(
-        False, '--test-mode', hidden=True, help='Enable mock mode for testing without GenAI key.'
-    ),
+    identifier: Annotated[str | None, typer.Argument(help=HELP_PERSONA_ARG)] = None,
+    all: Annotated[
+        bool,
+        typer.Option('--all', help='Force bootstrap compilation from scratch (loads active and subsumed).'),
+    ] = False,
+    visualize: Annotated[
+        bool,
+        typer.Option('--visualize', help='Output a Mermaid representation of the Knowledge Graph.'),
+    ] = False,
+    model: Annotated[
+        str,
+        typer.Option(help='The model to use for extraction (MCP sampling emulator).'),
+    ] = 'gemini-3.1-pro-preview',
+    commit: Annotated[
+        list[str] | None,
+        typer.Option(
+            '--commit',
+            help='Structured JSON payload(s), file path(s), or glob(s) containing ExtractedGraph(s) to commit.',
+        ),
+    ] = None,
+    monolithic: Annotated[
+        bool,
+        typer.Option(
+            '--monolithic',
+            help='Run single-pass persona introspection (shortcut for --strategy monolithic).',
+        ),
+    ] = False,
+    strategy: Annotated[
+        str | None,
+        typer.Option('--strategy', help='Override introspection strategy: monolithic, chain, or assembly.'),
+    ] = None,
+    test_mode: Annotated[
+        bool,
+        typer.Option('--test-mode', hidden=True, help='Enable mock mode for testing without GenAI key.'),
+    ] = False,
 ):
     """
-    Compress L1 memories into the L2 Cognitive Map. Runs the Council Assembly pipeline.
+    Compress L1 memories into the L2 Cognitive Map using the persona's configured introspection strategy.
     """
 
     try:
         active_id = persona.get_active_persona_id(identifier)
         persona_dir = persona.get_persona_path(active_id)
+        persona_obj, compaction_cfg = load_persona_introspection_context(persona_dir)
+        resolved_strategy = resolve_introspection_strategy(
+            compaction_cfg, strategy=strategy, monolithic=monolithic
+        ).value
+        persona_label = persona_obj.name if persona_obj is not None else active_id
 
-        console.print(f"Running Council Introspection Assembly for persona '{active_id}'...")
+        console.print(f"Running introspection for persona '{persona_label}' (strategy: {resolved_strategy})...")
         with Progress(
             SpinnerColumn(),
             TextColumn('[progress.description]{task.description}'),
@@ -1490,12 +1515,15 @@ def introspect(
             console=console,
             transient=False,
         ) as progress:
-            task = progress.add_task('[cyan]Introspecting L2 Cognitive Map...[/cyan]', total=9)
+            task_handle = progress.add_task('[cyan]Introspecting L2 Cognitive Map...[/cyan]', total=None)
+            last_total = 1
 
             def on_progress(current: int, total: int, description: str) -> None:
+                nonlocal last_total
+                last_total = max(total, 1)
                 progress.update(
-                    task,
-                    total=total,
+                    task_handle,
+                    total=last_total,
                     completed=current - 1,
                     description=f'[cyan][{current}/{total}] {description}[/cyan]',
                 )
@@ -1507,11 +1535,20 @@ def introspect(
                 test_mode=test_mode,
                 commit_payload=commit,
                 progress_callback=on_progress,
+                strategy=strategy,
+                monolithic=monolithic,
             )
-            progress.update(task, completed=9, description='[bold green]✓ Introspection complete.[/bold green]')
+            progress.update(
+                task_handle,
+                total=last_total,
+                completed=last_total,
+                description='[bold green]✓ Introspection complete.[/bold green]',
+            )
 
+        final_strategy = graph.graph.get('introspection_strategy') or resolved_strategy
         console.print(
-            '[bold green]Introspection Assembly completed successfully. L2 Cognitive Map updated.[/bold green]'
+            f'[bold green]Introspection ({final_strategy}) completed successfully. '
+            'L2 Cognitive Map updated.[/bold green]'
         )
 
         if visualize:

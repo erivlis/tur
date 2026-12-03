@@ -1046,3 +1046,96 @@ def test_admin_session_prune_cli_and_list_consolidated(mock_workspace):
     assert 'deleted=2' in del_res.stdout
 
 
+def test_admin_persona_introspection_inspect_configure_and_reset(mock_workspace):
+    """EP-0119: tur-adm persona introspection configures strategy/stages/ontology and persona view displays it."""
+    from tur.memory.introspection import load_persona_introspection_context
+    from tur.models import IntrospectionStrategy
+
+    _, persona_id, _ = mock_workspace
+    persona_dir = Path('.tur/personas') / persona_id
+
+    # 1. Inspect default configuration
+    inspect_res = runner.invoke(admin_app, ['persona', 'introspection', 'Ariel'])
+    assert inspect_res.exit_code == 0
+    assert 'assembly' in inspect_res.stdout
+    assert 'Built-in stages:' in inspect_res.stdout
+
+    # 2. Configure monolithic strategy, prompt, reflection criteria, and custom ontology
+    cfg_res = runner.invoke(
+        admin_app,
+        [
+            'persona',
+            'introspection',
+            'Ariel',
+            '--strategy',
+            'monolithic',
+            '--prompt',
+            'Keep graph minimal and concrete.',
+            '--criterion',
+            'Preserve source attribution',
+            '--custom-edge-type',
+            'verifies_claim',
+            '--custom-node-type',
+            'Artifact',
+        ],
+    )
+    assert cfg_res.exit_code == 0
+    assert 'Updated introspection configuration' in cfg_res.stdout
+    assert 'monolithic' in cfg_res.stdout
+
+    _, loaded_cfg = load_persona_introspection_context(persona_dir)
+    assert loaded_cfg.strategy == IntrospectionStrategy.MONOLITHIC
+    assert loaded_cfg.prompt == 'Keep graph minimal and concrete.'
+    assert loaded_cfg.reflection_criteria == ['Preserve source attribution']
+    assert loaded_cfg.ontology.custom_edge_types == ['verifies_claim']
+    assert loaded_cfg.ontology.custom_node_types == ['Artifact']
+
+    # 3. persona view surfaces active introspection strategy
+    view_res = runner.invoke(admin_app, ['persona', 'view', 'Ariel'])
+    assert view_res.exit_code == 0
+    assert 'Introspection' in view_res.stdout
+    assert 'monolithic' in view_res.stdout
+
+    # 4. Configure assembly strategy with opt-in built-in stages
+    stages_res = runner.invoke(
+        admin_app,
+        [
+            'persona',
+            'introspection',
+            'Ariel',
+            '--strategy',
+            'assembly',
+            '--stage',
+            'IntegrityVerifier',
+            '--stage',
+            'OntologyExtractor',
+            '--stage',
+            'BoundaryEnforcer',
+        ],
+    )
+    assert stages_res.exit_code == 0
+    _, loaded_stages_cfg = load_persona_introspection_context(persona_dir)
+    assert loaded_stages_cfg.strategy == IntrospectionStrategy.ASSEMBLY
+    assert loaded_stages_cfg.stages == ['IntegrityVerifier', 'OntologyExtractor', 'BoundaryEnforcer']
+
+    # 5. Reject unknown stage without mutating config
+    bad_stage_res = runner.invoke(
+        admin_app,
+        ['persona', 'introspection', 'Ariel', '--stage', 'UnknownStage'],
+    )
+    assert bad_stage_res.exit_code == 1
+    assert 'Unknown introspection stage' in bad_stage_res.stdout
+    _, still_good_cfg = load_persona_introspection_context(persona_dir)
+    assert still_good_cfg.stages == ['IntegrityVerifier', 'OntologyExtractor', 'BoundaryEnforcer']
+
+    # 6. Reset clears custom compaction configuration
+    reset_res = runner.invoke(admin_app, ['persona', 'introspection', 'Ariel', '--reset'])
+    assert reset_res.exit_code == 0
+    assert 'Reset introspection configuration' in reset_res.stdout
+    _, reset_cfg = load_persona_introspection_context(persona_dir)
+    assert reset_cfg.strategy == IntrospectionStrategy.ASSEMBLY
+    assert reset_cfg.stages == []
+    assert reset_cfg.prompt is None
+
+
+

@@ -552,17 +552,29 @@ async def test_mcp_introspect(mock_mcp_env, monkeypatch):
     stub_graph = nx.DiGraph()
     stub_graph.add_node('test-node', type='Fact', content='Test fact', status='active', confidence=1.0)
 
-    monkeypatch.setattr(introspection, 'run_introspection', lambda *args, **kwargs: stub_graph)
+    captured_kwargs: dict = {}
+
+    def fake_run_intro(*args, **kwargs):
+        captured_kwargs.update(kwargs)
+        return stub_graph
+
+    monkeypatch.setattr(introspection, 'run_introspection', fake_run_intro)
 
     result = await mcp_server.introspect(bootstrap=True)
-    assert 'Council Introspection complete' in result
+    assert 'Introspection complete (strategy: assembly)' in result
     assert '1 nodes' in result
     assert 'mermaid' in result
 
+    # Test strategy override
+    captured_kwargs.clear()
+    mono_result = await mcp_server.introspect(bootstrap=False, monolithic=True)
+    assert 'Introspection complete (strategy: monolithic)' in mono_result
+    assert captured_kwargs.get('monolithic') is True
+
     # Test error in introspection
-    monkeypatch.setattr(introspection, 'run_introspection', MagicMock(side_effect=RuntimeError('Council failure')))
+    monkeypatch.setattr(introspection, 'run_introspection', MagicMock(side_effect=RuntimeError('Pipeline failure')))
     res_err = await mcp_server.introspect()
-    assert 'Error during Council Introspection: Council failure' in res_err
+    assert 'Error during introspection: Pipeline failure' in res_err
 
 
 def test_mcp_lock_contention_graceful_handling(mock_mcp_env, monkeypatch):
@@ -657,7 +669,7 @@ async def test_mcp_introspect_streaming_telemetry(mock_mcp_env, monkeypatch):
     mock_ctx = MockFastMCPContext()
     res = await mcp_server.introspect(bootstrap=False, ctx=mock_ctx)
 
-    assert 'Council Introspection complete' in res
+    assert 'Introspection complete (strategy: assembly)' in res
     assert len(mock_ctx.progress_calls) == 3
     assert mock_ctx.progress_calls[0] == (1, 9, None)
     assert mock_ctx.progress_calls[-1] == (9, 9, None)

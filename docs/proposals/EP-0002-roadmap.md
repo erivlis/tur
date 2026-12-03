@@ -308,9 +308,10 @@ The maturation of the 100-series proposals produces eight emergent architectural
     * **OKF Storage Backend (EP-0120) [Status: Implemented]:** Mapped L1/L2 structures to standard Markdown
       directories/OKF while retaining Merkle integrity, TMS decay, and Hebbian pruning. Centralized YAML deserialization
       via `yaml_safe_load` in `tur._helpers`.
-    * **Persona-Centric Introspection Architecture (EP-0119) [Status: Accepted]:** Formalizing persona-owned deductive
-      memory compaction pipelines, allowing monolithic reflection prompts, prompt sequences, or opt-in subagent
-      assemblies (e.g. Council of Giants).
+    * **Persona-Centric Introspection Architecture (EP-0119) [Status: Implemented]:** Persona-owned deductive
+      memory compaction pipelines configured via `CONSTITUTION.md` (with `persona.yaml` fallback), supporting
+      `monolithic`, `chain`, and opt-in `assembly` strategies, custom prompts/reflection criteria, CLI/MCP overrides,
+      and `tur-adm persona introspection` management.
     * **Canonical Ontology and Relational Extensibility (EP-0126) [Status: Implemented]:** Formalizing canonical
       `NodeType` and `EdgeType` Enums, adding `metaphor_for` mapping, and supporting controlled schema extensibility
       for domain personas.
