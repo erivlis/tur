@@ -241,3 +241,21 @@ async def signal_watcher_loop(session_id: str, agent_id: str, server_session):
       `send_message`, `read_messages`, and `ack_messages` MCP tools via an optional `ctx: Context` parameter.
     * `ack_messages` resets the anti-cascade sampling depth so future urgent/delegate signals may re-escalate.
     * 14 tests in `tests/test_signal_delivery.py`; full suite 520 passed, ruff clean.
+
+## Known Limitations
+
+* **Per-process rate limiting and anti-cascade:** The Tier 2 rate limiter (2 dispatches/minute) and the anti-cascade
+  depth guard are enforced per MCP server process, not globally across Distributed Manifestations. If two Tur MCP
+  server instances share one session, each enforces its own limit (effectively 4/min globally) and each maintains its
+  own depth guard. Deployments with multiple concurrent watcher processes per session should designate a single
+  watcher process to avoid duplicate sampling dispatches.
+* **Session-scoped Tier 1 resource:** The `tur://session/{session_id}/signals` MCP resource returns all signals for
+  the session regardless of recipient. The subscribing harness filters by recipient locally. The resource URI has no
+  agent segment, so per-agent scoping would require a URI template change.
+* **Anti-cascade blocks delegation chains:** The depth guard prevents an agent inside a sampled turn from emitting
+  `urgent`/`delegate` signals, which blocks legitimate cascade delegation chains (A→B urgent, B→C urgent). This is a
+  deliberate trade-off to prevent runaway sampling feedback loops.
+* **Signal truncation in Tier 2 alerts:** Tier 2 sampling alerts show at most 5 urgent signals per batch
+  (`urgent_signals[:5]`). Additional signals beyond 5 are included in the resource stream but not in the sampling
+  alert text.
+

@@ -61,10 +61,7 @@ def signal_workspace(tmp_path, monkeypatch):
 
 def _reset_signal_state():
     """Clear module-level EP-0123 delivery state so tests are hermetic."""
-    mcp_server._signal_subscribers.clear()
-    mcp_server._watch_cursor.clear()
-    mcp_server._sampling_dispatches.clear()
-    mcp_server._sampling_depth.clear()
+    mcp_server.signal_delivery_state.clear()
 
 
 @pytest.fixture(autouse=True)
@@ -150,12 +147,12 @@ def test_get_signals_since_scoped_by_agent_and_unread(signal_workspace):
 
 def test_sampling_rate_allowed_limit():
     _reset_signal_state()
-    assert mcp_server._sampling_rate_allowed('sess_rl') is True
-    assert mcp_server._sampling_rate_allowed('sess_rl') is True  # 2nd allowed
-    assert mcp_server._sampling_rate_allowed('sess_rl') is False  # 3rd within window rejected
+    assert mcp_server.signal_delivery_state.sampling_rate_allowed('sess_rl') is True
+    assert mcp_server.signal_delivery_state.sampling_rate_allowed('sess_rl') is True  # 2nd allowed
+    assert mcp_server.signal_delivery_state.sampling_rate_allowed('sess_rl') is False  # 3rd within window rejected
 
     # Different session unaffected
-    assert mcp_server._sampling_rate_allowed('sess_rl_2') is True
+    assert mcp_server.signal_delivery_state.sampling_rate_allowed('sess_rl_2') is True
 
 
 # ---------------------------------------------------------------------------
@@ -229,7 +226,7 @@ async def test_dispatch_tier2_blocked_by_depth_anti_cascade():
     server_session.create_message = MagicMock()
 
     # Simulate already inside a sampled turn
-    mcp_server._sampling_depth[('sess_t2', 'agent_B')] = 1
+    mcp_server.signal_delivery_state.set_sampling_depth('sess_t2', 'agent_B', 1)
 
     urgent = [
         {'id': 'sig_1', 'sequence': 1, 'type': 'urgent', 'sender': 'agent_A',
@@ -264,11 +261,11 @@ async def test_dispatch_tier2_blocked_without_sampling_capability():
 def test_register_and_unregister_subscriber():
     _reset_signal_state()
     fake_session = MagicMock()
-    mcp_server._register_signal_subscriber('sess_reg', 'agent_A', fake_session)
-    assert mcp_server._signal_subscribers['sess_reg']['agent_A'] is fake_session
+    mcp_server.signal_delivery_state.register_subscriber('sess_reg', 'agent_A', fake_session)
+    assert mcp_server.signal_delivery_state._subscribers['sess_reg']['agent_A'] is fake_session
 
-    mcp_server._unregister_signal_subscriber('sess_reg', 'agent_A')
-    assert 'sess_reg' not in mcp_server._signal_subscribers
+    mcp_server.signal_delivery_state.unregister_subscriber('sess_reg', 'agent_A')
+    assert 'sess_reg' not in mcp_server.signal_delivery_state._subscribers
 
 
 # ---------------------------------------------------------------------------
@@ -302,7 +299,7 @@ async def test_watcher_emits_resource_notification(monkeypatch):
 
     fake_session = MagicMock()
     fake_session.send_resource_updated = MagicMock()
-    mcp_server._register_signal_subscriber(session_id, 'agent_B', fake_session)
+    mcp_server.signal_delivery_state.register_subscriber(session_id, 'agent_B', fake_session)
 
     captured = {}
 
@@ -339,7 +336,7 @@ async def test_watcher_advances_cursor_on_second_pass(monkeypatch):
 
     fake_session = MagicMock()
     fake_session.send_resource_updated = MagicMock()
-    mcp_server._register_signal_subscriber(session_id, 'agent_B', fake_session)
+    mcp_server.signal_delivery_state.register_subscriber(session_id, 'agent_B', fake_session)
 
     calls = []
 
@@ -376,7 +373,7 @@ async def test_watcher_triggers_tier2_for_urgent(monkeypatch):
     fake_session = _make_server_session(sampling=MagicMock())
     fake_session.create_message = MagicMock(return_value=MagicMock())
     fake_session.send_resource_updated = MagicMock()
-    mcp_server._register_signal_subscriber(session_id, 'agent_B', fake_session)
+    mcp_server.signal_delivery_state.register_subscriber(session_id, 'agent_B', fake_session)
 
     def fake_get_signals_since(sid, agent_id, since_sequence=0, unread_only=True, limit=50):
         return [

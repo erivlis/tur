@@ -1,6 +1,7 @@
 import contextlib
 import io
 import json
+import os
 import shutil
 import sys
 import tarfile
@@ -93,11 +94,13 @@ message_app = typer.Typer(help='Inspect inter-agent messages and Lamport Vector 
 model_app = typer.Typer(help='Manage ONNX embedding models and tokenizers.')
 contract_app = typer.Typer(help='Inspect and validate cognitive skill contracts.')
 backups_app = typer.Typer(help='List and prune pre-migration storage snapshots.')
+signal_app = typer.Typer(help='Manage EP-0123 reactive signal delivery subscriptions.')
 
 app.add_typer(persona_app, name='persona')
 app.add_typer(memory_app, name='memory')
 app.add_typer(session_app, name='session')
 app.add_typer(message_app, name='message')
+app.add_typer(signal_app, name='signal')
 app.add_typer(model_app, name='model')
 app.add_typer(contract_app, name='contract')
 app.add_typer(backups_app, name='backups')
@@ -2174,6 +2177,58 @@ def backups_prune(
         console.print(f'[bold green]Deleted {deleted} old migration snapshot(s).[/bold green]')
     except Exception as e:
         handle_cli_error(e, 'Error pruning snapshots')
+
+
+# -----------------------------------------------------------------------------
+# EP-0123: Reactive Signal Delivery (CLI)
+# -----------------------------------------------------------------------------
+
+
+@signal_app.command('subscribe')
+@require_human
+def signal_subscribe(
+    agent_id: Annotated[
+        str | None,
+        typer.Argument(help='Agent ID to subscribe (defaults to TUR_AGENT_ID or mcp_agent).'),
+    ] = None,
+) -> None:
+    """Subscribe the calling agent to EP-0123 reactive signal delivery."""
+    from tur.mcp_server import signal_delivery_state
+
+    sess_id = session.get_active_session_id()
+    if not sess_id:
+        console.print('[red]Error: No active session found.[/red]')
+        raise typer.Exit(code=1)
+
+    env_agent_id = os.environ.get('TUR_AGENT_ID')
+    active_agent = agent_id or env_agent_id or 'mcp_agent'
+    # CLI has no live MCP ServerSession; register a placeholder sentinel so the
+    # subscription is explicit and trackable in this process's delivery state.
+    signal_delivery_state.register_subscriber(sess_id, active_agent, None)
+    console.print(f'[green]Subscribed {active_agent} to signal delivery in session {sess_id}.[/green]')
+
+
+@signal_app.command('unsubscribe')
+@require_human
+def signal_unsubscribe(
+    agent_id: Annotated[
+        str | None,
+        typer.Argument(help='Agent ID to unsubscribe (defaults to TUR_AGENT_ID or mcp_agent).'),
+    ] = None,
+) -> None:
+    """Unsubscribe the calling agent from EP-0123 reactive signal delivery."""
+    from tur.mcp_server import signal_delivery_state
+
+    sess_id = session.get_active_session_id()
+    if not sess_id:
+        console.print('[red]Error: No active session found.[/red]')
+        raise typer.Exit(code=1)
+
+    env_agent_id = os.environ.get('TUR_AGENT_ID')
+    active_agent = agent_id or env_agent_id or 'mcp_agent'
+    signal_delivery_state.unregister_subscriber(sess_id, active_agent)
+    signal_delivery_state.reset_sampling_depth(sess_id, active_agent)
+    console.print(f'[green]Unsubscribed {active_agent} from signal delivery in session {sess_id}.[/green]')
 
 
 def main():

@@ -1105,6 +1105,11 @@ def get_signals_since(
     if not is_safe_identifier(agent_id):
         raise ValueError(f"Invalid agent ID: '{agent_id}'")
 
+    if since_sequence < 0:
+        raise ValueError(f"since_sequence must be non-negative, got {since_sequence}")
+    if limit < 1 or limit > 500:
+        raise ValueError(f"limit must be between 1 and 500, got {limit}")
+
     conn = get_db_connection(session_id)
     cursor = conn.cursor()
 
