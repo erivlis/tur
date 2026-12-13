@@ -8,16 +8,32 @@ from typing import Any
 import networkx as nx
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 
+from tur.memory.consensus import ProvenancePolynomial
 from tur.memory.recall import SEMANTIC_EDGE_WEIGHTS, pure_pagerank
 from tur.models import SessionState
 from tur.text import tokenize_approx, tokenize_words
 
 _TEMPLATE_DIR = Path(__file__).parent / 'templates'
+
+
+def _format_provenance_filter(val: Any) -> str:
+    """Format an N[X] provenance polynomial for wake prompt rendering, returning '' when absent."""
+    if not val:
+        return ''
+    if isinstance(val, dict) and not val.get('terms'):
+        return ''
+    poly = ProvenancePolynomial.coerce(val)
+    if poly.is_zero():
+        return ''
+    return poly.format()
+
+
 _JINJA_ENV = Environment(
     loader=FileSystemLoader(_TEMPLATE_DIR),
     autoescape=select_autoescape(['html', 'xml']),
     cache_size=10,
 )
+_JINJA_ENV.filters['format_provenance'] = _format_provenance_filter
 _PERSONA_TEMPLATE = _JINJA_ENV.get_template('persona.j2')
 
 
@@ -124,10 +140,13 @@ def _extract_seed_scores(
         node_id = str(node.get('id', ''))
         content = str(node.get('content', ''))
         is_pinned = bool(node.get('pinned', False))
+        is_dilemma = bool(node.get('jtms_dilemma', False))
 
         score = 0.0
         if is_pinned:
             score += 2.0
+        if is_dilemma:
+            score += 1.5
 
         # Check if node id or label tokens appear in context
         id_tokens = {t.lower() for t in tokenize_words(node_id)}
@@ -175,7 +194,7 @@ def apply_budgeted_wake(
         raw_nodes = [
             n
             for n in state.knowledge_graph.get('nodes', [])
-            if n.get('status') not in ('archived', 'superseded')
+            if n.get('status') not in ('archived', 'superseded', 'refuted')
             and (n.get('confidence') is None or float(n.get('confidence', 1.0)) > 0.2)
         ]
         raw_links = [
@@ -212,14 +231,22 @@ def apply_budgeted_wake(
             ntype = str(node.get('type', 'Concept'))
             content = str(node.get('content', ''))
             pinned = bool(node.get('pinned', False))
+            is_dilemma = bool(node.get('jtms_dilemma', False))
             conf = float(node.get('confidence', 1.0))
             ppr_val = float(ppr_scores.get(nid, 0.0))
 
-            rendered_node = f'* **{nid}** ({ntype}):\n  {content}' + (' [PINNED]' if pinned else '')
+            prov_str = _format_provenance_filter(node.get('provenance'))
+            rendered_node = (
+                f'* **{nid}** ({ntype}):\n  {content}'
+                + (' [PINNED]' if pinned else '')
+                + (' [CONDITIONED]' if node.get('status') == 'conditioned' else '')
+                + (f' [Provenance: {prov_str}]' if prov_str else '')
+            )
             w = tokenizer(rendered_node)
             node_weights.append(w)
 
-            val = (ppr_val + 1e-4) * conf * (2.0 if pinned else 1.0)
+            salience_boost = (2.0 if pinned else 1.0) * (1.75 if is_dilemma else 1.0)
+            val = (ppr_val + 1e-4) * conf * salience_boost
             node_values.append(val)
 
         # Solve 0-1 Knapsack for nodes

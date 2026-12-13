@@ -54,9 +54,17 @@ You have established the following relational anchors and existential axioms wit
     Below is the active topological map of your derived knowledge:
 
     ### Active Nodes:
-    {% for node in knowledge_graph.nodes if node.status != 'archived' and node.status != 'superseded' and (node.confidence is not defined or node.confidence > 0.2) %}
+    {% for node in knowledge_graph.nodes if node.status not in ('archived', 'superseded', 'refuted') and (node.confidence is not defined or node.confidence > 0.2) %}
     * **{{ node.id }}** ({{ node.type }}):
-      {{ node.content }} {% if node.pinned %}[PINNED]{% endif %}
+      {{ node.content }}{% if node.pinned %} [PINNED]{% endif %}{% if node.status == 'conditioned' %} [CONDITIONED]{% endif %}{% set prov_str = node.provenance | format_provenance %}{% if prov_str %} [Provenance: {{ prov_str }}]{% endif %}
+      {% if node.jtms_dilemma %}
+      > **JTMS Dilemma (Awaiting Empirical Resolution):** Resolve this conflict with an empirical test vector before asserting a single branch.
+      {% if node.jtms_justifications %}
+      {% for j in node.jtms_justifications %}
+      >   - Branch `{{ j.assertion_id }}` (IN: {{ j.in_list | join(', ') or 'none' }} | OUT: {{ j.out_list | join(', ') or 'none' }})
+      {% endfor %}
+      {% endif %}
+      {% endif %}
     {% endfor %}
 
     ### Active Relations:

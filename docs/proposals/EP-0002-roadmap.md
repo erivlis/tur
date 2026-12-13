@@ -15,7 +15,7 @@ status: active
 | **Status**  | Active          |
 | **Type**    | Informational   |
 | **Created** | 2026-02-19      |
-| **Updated** | 2026-12-01      |
+| **Updated** | 2026-12-06      |
 
 ## Abstract
 
@@ -201,7 +201,7 @@ The maturation of the 100-series proposals produces eight emergent architectural
 * **Track: Persona Lifecycle & Creation**
     * **Global Persona Architecture (EP-0114) [Status: Implemented]:** Decoupling the Traveler configuration (stored
       globally in `~/.tur/`) from local workspace Terrain state to isolate core entity DNA.
-    * **Terrain Isolation & Workspace Resolution (EP-0124) [Status: Accepted (Phase 1 & 1.5 Implemented)]:** Enforcing
+    * **Terrain Isolation & Workspace Resolution (EP-0124) [Status: Implemented]:** Enforcing
       strict compartmentalization between independent project codebases, removing MCP CWD hijacking, establishing a
       4-tier workspace resolution protocol, and standardizing the canonical delegation framework.
     * **Harness & Terrain Adapters (EP-0109) [Status: Superseded]:** Early concept of the Space Suit Protocol;
@@ -229,8 +229,10 @@ The maturation of the 100-series proposals produces eight emergent architectural
       whiteboard for concurrency synchronization.
     * **Reactive Signal Delivery (EP-0123) [Status: Draft]:** Active notification push mechanisms for inter-agent
       signals across MCP-connected swarms.
-    * **Algebraic Meditation Consensus (EP-0122) [Status: Draft]:** Multi-agent consensus mechanisms for distributed
-      persona governance.
+    * **Algebraic Meditation Consensus (EP-0122) [Status: Implemented]:** Deterministic multi-manifestation L2 consensus
+      via $\mathbb{N}[X]$ provenance semirings, CRDT join semilattices (`semilattice_join`), Doyle JTMS contradiction
+      containment, zero-decay apophatic boundary preservation, Meditation Sync in `tired_logic`, and
+      `tur inspect-provenance` / `tur memory provenance` / MCP `inspect_provenance()`.
     * **Multi-Process State Synchronization and File Locking Architecture (EP-0129) [Status: Implemented]:** Adopting
       `filelock` to eliminate multi-agent read-modify-write race conditions and establish cross-platform process
       synchronization for shared indices, session continuity, and storage evolution.
@@ -369,6 +371,9 @@ Roadmap document implemented across `docs/proposals/` and core CLI/MCP implement
 
 ## Change Log
 
+* **2026-12-06:**
+    * Marked **EP-0122 (Algebraic Meditation Consensus — Provenance Semirings and CRDT Lattices for Swarm Memory)** as **Implemented** with `src/tur/memory/consensus.py`, OKF/YAML provenance persistence, Doyle JTMS contradiction containment, zero-decay apophatic boundary preservation, Meditation Sync in `session.tired_logic`, compiler dilemma rendering, `tur inspect-provenance` / `tur memory provenance`, MCP `inspect_provenance()`, and `docs/concepts/algebraic-meditation.md`.
+    * Synchronized **EP-0124 (Terrain Isolation & Workspace Resolution)** status to **Implemented** to match `docs/proposals/index.md`.
 * **2026-12-02:**
     * Marked **EP-0125 (Storage Evolution and Migration Protocol)** as **Implemented** with explicit `storage_schema_version`/`schema_version` tracking, read-only runtime compatibility guards, the 5-stage atomic `MigrationRunner`, CWE-22 safe snapshot rollback, and `tur-adm migrate` / `rollback` / `backups` commands.
 * **2026-12-01:**

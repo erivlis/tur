@@ -919,11 +919,43 @@ def complete_task(task_id: str | None = None) -> str:
 
 
 @mcp.tool()
-@mcp_contention_guard()
-def tired(agent_id: str | None = None, transcript: str | None = None) -> str:
+@mcp_contention_guard(as_dict=True)
+def inspect_provenance(node_id: str, identifier: str | None = None) -> dict:
     """
-    Marks the agent as idle, runs staged dreaming, and ends the session if all agents are idle.
-    This replaces standard sleep() intermediate-turn in multi-agent environments.
+    Inspect the N[X] provenance polynomial, Doyle JTMS justifications, and causal neighborhood
+    of a node in the L2 Cognitive Map.
+
+    Args:
+        node_id: The L2 Cognitive Map node ID or unique prefix to inspect.
+        identifier: Optional persona name or UUID. If omitted, uses the active default persona.
+    """
+    from tur.memory import inspect_node_provenance
+
+    try:
+        active_id = get_active_persona_id(identifier)
+        persona_dir = get_persona_path(active_id)
+        return inspect_node_provenance(persona_dir, node_id)
+    except LockTimeoutError:
+        raise
+    except Exception as e:
+        return {'error': str(e)}
+
+
+@mcp.tool()
+@mcp_contention_guard()
+def tired(
+    agent_id: str | None = None,
+    transcript: str | None = None,
+    staged_payload: str | None = None,
+) -> str:
+    """
+    Marks the agent as idle, stages local discoveries, and executes Meditation Sync consensus
+    when all registered manifestations in the session are idle.
+
+    Args:
+        agent_id: Optional agent identifier override.
+        transcript: Optional chat log transcript content.
+        staged_payload: Optional structured JSON payload (graph or memory list) to stage for Meditation Sync.
     """
     global _active_session_id
     sess_id = _active_session_id or get_active_session_id()
@@ -933,7 +965,7 @@ def tired(agent_id: str | None = None, transcript: str | None = None) -> str:
     if agent_id and env_agent_id and agent_id != env_agent_id and not agent_id.startswith(env_agent_id + '.'):
         raise ValueError(f"Namespace violation: agent_id '{agent_id}' does not match calling agent '{env_agent_id}'.")
     active_agent = agent_id or env_agent_id or 'mcp_agent'
-    res = tired_logic(sess_id, active_agent, transcript)
+    res = tired_logic(sess_id, active_agent, transcript, staged_payload=staged_payload)
     if 'Consensus sleep reached' in res:
         _active_session_id = None
     return res

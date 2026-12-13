@@ -43,14 +43,15 @@ overwriting each other's immediate working context. It defines "What I Am Doing.
 * `read_notes(include_previous=True)` -> Queries broadcast notes with seamless dual-backend fallback (SQLite with flat YAML fallback) across ancestor sessions.
 * `diff()` / `diff_memories()` -> Epistemic mutation delta tracking (`ADDED`, `SUPERSEDED`, `REFUTED`, `DECAYED`, `MODIFIED`) comparing sessions against predecessor checkpoints.
 
-## Truth Maintenance & Refutation Cascades
+## Truth Maintenance, Refutation Cascades & Algebraic Meditation Consensus
 
-Tur does not treat memories as isolated, static facts. Memory nodes form a directed associative graph with explicit dependency edges (`depends_on`, `refines`, `contradicts`, `superseded_by`).
+Tur does not treat memories as isolated, static facts. Memory nodes form a directed associative graph with explicit dependency edges (`depends_on`, `refines`, `contradicts`, `competes_with`, `superseded_by`, `refutes`, `refuted_by`).
 
-Under our **Truth Maintenance System (TMS)** (powered by `TruthMaintenanceEngine`):
-- When a foundational premise or architectural assumption is refuted (via the **Popperian Falsification** protocol), the engine does not leave orphaned downstream logic.
-- Instead, a **refutation cascade** propagates down the dependency graph, automatically deactivating or flagging derived memories and stale hypotheses.
-- This prevents "zombie context" where an agent continues reasoning from an axiom that was already proven false in a previous session.
+Under our **Truth Maintenance System (TMS)** (powered by `TruthMaintenanceEngine`) and **Algebraic Meditation Consensus** ([EP-0122](../proposals/EP-0122-algebraic-meditation-consensus.md), see [Algebraic Meditation Consensus](algebraic-meditation.md)):
+- **Provenance Semirings ($\mathbb{N}[X]$) & CRDT Joins:** When parallel manifestations conclude work via `tired()`, staged subgraphs merge via a commutative, associative, idempotent join semilattice (`semilattice_join`) with noisy-OR confidence reinforcement and polynomial provenance tracking ($A \oplus B$, $A \otimes B$).
+- **Doyle JTMS Containment:** Contradictions across distinct manifestations are preserved as conditioned `(IN, OUT)` branches with an `OpenQuestion` dilemma node (`Awaiting Empirical Resolution`) rather than destructively overwritten via last-write-wins.
+- **Apophatic Refutation Cascades:** When a foundational premise is refuted via a `refutes` edge, the absorbing zero annihilator ($0 \otimes P = 0$) collapses the target and downstream `depends_on`/`refines` dependents while preserving `historical_provenance` and anchoring a zero-decay (`decay_rate = 0.0`) `ApophaticBoundary` node.
+- **Inspection:** Query any L2 node's derivation polynomial and JTMS justifications via `tur inspect-provenance <node_id>` (`tur memory provenance <node_id>`) or MCP `inspect_provenance()`.
 
 ## Entropy Management: Progressive Disclosure
 

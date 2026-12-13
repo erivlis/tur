@@ -710,8 +710,11 @@ class TruthMaintenanceEngine(IntrospectionSubagent):
         super().__init__(name, role)
 
     def _resolve_conflicts(self, graph: nx.DiGraph):
-        """Resolves direct contradicts, superseded_by, and refuted_by conflict relations."""
-        for u, v in graph.edges:
+        """Resolves direct contradicts, superseded_by, refuted_by, and refutes conflict relations."""
+        from tur.memory.consensus import ProvenancePolynomial, apply_jtms_containment
+
+        has_manifestation_contradiction = False
+        for u, v in list(graph.edges):
             d = graph.edges[u, v]
             edge_type = d.get('type')
             if edge_type in ('superseded_by', 'refuted_by'):
@@ -719,16 +722,45 @@ class TruthMaintenanceEngine(IntrospectionSubagent):
                 if (
                     graph.nodes.get(v, {}).get('status') == 'active'
                     and graph.nodes.get(v, {}).get('confidence', 1.0) > 0.0
-                    and graph.nodes[u].get('status') != 'superseded'
+                    and graph.nodes[u].get('status') not in ('superseded', 'refuted')
                 ):
+                    if edge_type == 'refuted_by':
+                        prev_prov = ProvenancePolynomial.coerce(graph.nodes[u].get('provenance'))
+                        if not prev_prov.is_zero():
+                            prev_hist = ProvenancePolynomial.coerce(graph.nodes[u].get('historical_provenance'))
+                            graph.nodes[u]['historical_provenance'] = prev_hist.join(prev_prov).to_dict()
+                            graph.nodes[u]['provenance'] = prev_prov.annihilate().to_dict()
+                            graph.nodes[u]['annihilated'] = True
                     graph.nodes[u]['status'] = 'superseded'
                     graph.nodes[u]['confidence'] = 0.0
                     graph.nodes[u]['updated_at'] = datetime.now(UTC).isoformat()
+            elif edge_type == 'refutes':
+                # u refutes v via absorbing zero annihilator
+                if (
+                    graph.nodes.get(u, {}).get('status') == 'active'
+                    and graph.nodes.get(u, {}).get('confidence', 1.0) > 0.0
+                    and graph.nodes.get(v, {}).get('status') not in ('superseded', 'refuted')
+                ):
+                    prev_prov = ProvenancePolynomial.coerce(graph.nodes[v].get('provenance'))
+                    if not prev_prov.is_zero():
+                        prev_hist = ProvenancePolynomial.coerce(graph.nodes[v].get('historical_provenance'))
+                        graph.nodes[v]['historical_provenance'] = prev_hist.join(prev_prov).to_dict()
+                    graph.nodes[v]['provenance'] = prev_prov.annihilate().to_dict()
+                    graph.nodes[v]['annihilated'] = True
+                    graph.nodes[v]['status'] = 'refuted'
+                    graph.nodes[v]['confidence'] = 0.0
+                    graph.nodes[v]['updated_at'] = datetime.now(UTC).isoformat()
             elif edge_type == 'contradicts':
-                # u and v contradict each other. Resolve by created_at timestamp.
                 u_data = graph.nodes.get(u)
                 v_data = graph.nodes.get(v)
                 if u_data and v_data and u_data.get('status') == 'active' and v_data.get('status') == 'active':
+                    # Multi-manifestation contradictions use Doyle JTMS containment rather than destructive LWW
+                    vars_u = ProvenancePolynomial.coerce(u_data.get('provenance')).variables
+                    vars_v = ProvenancePolynomial.coerce(v_data.get('provenance')).variables
+                    if vars_u and vars_v and vars_u != vars_v:
+                        has_manifestation_contradiction = True
+                        continue
+
                     try:
                         u_time = datetime.fromisoformat(u_data.get('created_at', ''))
                         v_time = datetime.fromisoformat(v_data.get('created_at', ''))
@@ -753,8 +785,13 @@ class TruthMaintenanceEngine(IntrospectionSubagent):
                             v, u, type='superseded_by', confidence=1.0, created_at=datetime.now(UTC).isoformat()
                         )
 
+        if has_manifestation_contradiction:
+            apply_jtms_containment(graph)
+
     def _propagate_deactivations(self, graph: nx.DiGraph):
         """Propagates deactivations downstream through depends_on and refines dependencies."""
+        from tur.memory.consensus import ProvenancePolynomial
+
         visited = set()
 
         def propagate_decay(node_id):
@@ -763,16 +800,24 @@ class TruthMaintenanceEngine(IntrospectionSubagent):
             visited.add(node_id)
             node_data = graph.nodes[node_id]
 
-            # If node is inactive/superseded, propagate to dependents
-            if node_data.get('status') == 'superseded' or node_data.get('confidence', 1.0) <= 0.0:
+            # If node is inactive/superseded/refuted, propagate to dependents
+            if node_data.get('status') in ('superseded', 'refuted') or node_data.get('confidence', 1.0) <= 0.0:
+                is_refuted = node_data.get('status') == 'refuted' or bool(node_data.get('annihilated'))
                 dependents = [
                     u
                     for u, v in graph.edges
                     if v == node_id and graph.edges[u, v].get('type') in ['depends_on', 'refines']
                 ]
                 for dep in dependents:
+                    if is_refuted:
+                        prev_prov = ProvenancePolynomial.coerce(graph.nodes[dep].get('provenance'))
+                        if not prev_prov.is_zero():
+                            prev_hist = ProvenancePolynomial.coerce(graph.nodes[dep].get('historical_provenance'))
+                            graph.nodes[dep]['historical_provenance'] = prev_hist.join(prev_prov).to_dict()
+                        graph.nodes[dep]['provenance'] = prev_prov.annihilate().to_dict()
+                        graph.nodes[dep]['annihilated'] = True
                     graph.nodes[dep]['confidence'] = 0.0
-                    graph.nodes[dep]['status'] = 'superseded'
+                    graph.nodes[dep]['status'] = 'refuted' if is_refuted else 'superseded'
                     graph.nodes[dep]['updated_at'] = datetime.now(UTC).isoformat()
                     # Record trace edge refuted_by
                     if not graph.has_edge(dep, node_id) or graph[dep][node_id].get('type') != 'refuted_by':
@@ -888,9 +933,14 @@ class HebbianGraphDecayer(IntrospectionSubagent):
                 graph.nodes[node_id]['retrieval_count'] = graph.nodes[node_id].get('retrieval_count', 0) + count
 
         # Pruning based on turn count or retrieval count
+        from tur.memory.consensus import is_apophatic_node
+
         prune_list = []
         for node, data in graph.nodes(data=True):
-            if data.get('pinned', False) or data.get('type') == 'Constraint':
+            if is_apophatic_node(graph, node):
+                graph.nodes[node]['decay_rate'] = 0.0
+                continue
+            if data.get('pinned', False):
                 continue
 
             confidence = data.get('confidence', 1.0)
@@ -1068,8 +1118,8 @@ def format_graph_as_mermaid(graph: nx.DiGraph) -> str:
             lines.append(f'    {node}{{"Constraint"}}')
         elif ntype == NodeType.FACT.value:
             lines.append(f'    {node}("[Fact]")')
-        elif ntype == NodeType.BOUNDARY_NODE.value:
-            lines.append(f'    {node}[["BoundaryNode"]]')
+        elif ntype in (NodeType.BOUNDARY_NODE.value, NodeType.APOPHATIC_BOUNDARY.value):
+            lines.append(f'    {node}[["{ntype}"]]')
         elif ntype == NodeType.OPEN_QUESTION.value:
             lines.append(f'    {node}{{{{"OpenQuestion"}}}}')
         else:
@@ -1086,6 +1136,76 @@ def format_graph_as_mermaid(graph: nx.DiGraph) -> str:
     return '\n'.join(lines)
 
 
+def _parse_okf_concept_file(
+    file_path: Path,
+) -> tuple[str, dict[str, Any], list[tuple[str, str, dict[str, Any]]]] | None:
+    """Parse a single OKF L2 concept markdown file into (node_id, attrs, outgoing_edges)."""
+    content = file_path.read_text(encoding='utf-8')
+    if not content.startswith('---'):
+        return None
+    parts = content.split('---', 2)
+    if len(parts) < 3:
+        return None
+    data = yaml_safe_load(parts[1])
+    if not isinstance(data, dict):
+        return None
+
+    content_str = parts[2].strip()
+    if content_str.startswith('# Details'):
+        lines = content_str.splitlines()
+        if len(lines) > 2 and lines[0].strip() == '# Details':
+            content_str = '\n'.join(lines[2:]).strip()
+
+    raw_sv = data.get('schema_version', 1)
+    schema_version_val = raw_sv if (isinstance(raw_sv, int) and not isinstance(raw_sv, bool) and raw_sv >= 1) else 1
+    now_iso = datetime.now(UTC).isoformat()
+    attrs: dict[str, Any] = {
+        'schema_version': schema_version_val,
+        'type': data.get('node_type', 'Concept'),
+        'content': content_str,
+        'pinned': bool(data.get('pinned', False)),
+        'sources': data.get('sources', []),
+        'created_at': data.get('timestamp', now_iso),
+        'updated_at': data.get('timestamp', now_iso),
+        'confidence': float(data.get('confidence', 1.0)),
+        'retrieval_count': int(data.get('retrieval_count', 0)),
+        'status': data.get('status', 'active'),
+    }
+    for key in (
+        'embedding_model',
+        'embedding_vector',
+        'provenance',
+        'historical_provenance',
+        'source_confidences',
+        'jtms_justifications',
+    ):
+        if data.get(key) is not None:
+            attrs[key] = data[key]
+    if data.get('decay_rate') is not None:
+        attrs['decay_rate'] = float(data['decay_rate'])
+    for flag in ('jtms_dilemma', 'annihilated'):
+        if data.get(flag):
+            attrs[flag] = True
+
+    node_id = file_path.stem
+    edges: list[tuple[str, str, dict[str, Any]]] = []
+    for rel in data.get('relations', []):
+        target_id = rel.get('target', '').split('/')[-1].replace('.md', '')
+        edge_attrs: dict[str, Any] = {
+            'type': rel.get('type', 'links'),
+            'confidence': float(rel.get('confidence', 1.0)),
+            'created_at': rel.get('created_at', now_iso),
+        }
+        for ekey in ('provenance', 'source_confidences', 'jtms_branches'):
+            if rel.get(ekey) is not None:
+                edge_attrs[ekey] = rel[ekey]
+        if rel.get('conflict'):
+            edge_attrs['conflict'] = True
+        edges.append((node_id, target_id, edge_attrs))
+
+    return node_id, attrs, edges
+
+
 def load_l2_graph_from_okf(persona_dir: Path) -> nx.DiGraph | None:
     """Loads L2 concept nodes and edges from individual OKF markdown files."""
     active_dir = persona_dir / 'concepts' / 'active'
@@ -1094,76 +1214,21 @@ def load_l2_graph_from_okf(persona_dir: Path) -> nx.DiGraph | None:
     if not active_dir.exists() and not archive_dir.exists():
         return None
 
-    active_files = list(active_dir.glob('*.md'))
-    archive_files = list(archive_dir.glob('*.md'))
-
-    if not active_files and not archive_files:
+    concept_files = list(active_dir.glob('*.md')) + list(archive_dir.glob('*.md'))
+    if not concept_files:
         return None
 
     graph = nx.DiGraph()
-    edges_to_add = []
+    edges_to_add: list[tuple[str, str, dict[str, Any]]] = []
 
-    for file_path in active_files + archive_files:
-        try:
-            with open(file_path, encoding='utf-8') as f:
-                content = f.read()
-            if not content.startswith('---'):
+    for file_path in concept_files:
+        with contextlib.suppress(Exception):
+            parsed = _parse_okf_concept_file(file_path)
+            if parsed is None:
                 continue
-            parts = content.split('---', 2)
-            if len(parts) < 3:
-                continue
-            yaml_part = parts[1]
-            body_part = parts[2].strip()
-
-            data = yaml_safe_load(yaml_part)
-
-            node_id = file_path.stem
-
-            content_str = body_part
-            if content_str.startswith('# Details'):
-                lines = content_str.splitlines()
-                if len(lines) > 2 and lines[0].strip() == '# Details':
-                    content_str = '\n'.join(lines[2:]).strip()
-
-            raw_sv = data.get('schema_version', 1)
-            is_valid_sv = isinstance(raw_sv, int) and not isinstance(raw_sv, bool) and raw_sv >= 1
-            schema_version_val = raw_sv if is_valid_sv else 1
-            attrs = {
-                'schema_version': schema_version_val,
-                'type': data.get('node_type', 'Concept'),
-                'content': content_str,
-                'pinned': bool(data.get('pinned', False)),
-                'sources': data.get('sources', []),
-                'created_at': data.get('timestamp', datetime.now(UTC).isoformat()),
-                'updated_at': data.get('timestamp', datetime.now(UTC).isoformat()),
-                'confidence': float(data.get('confidence', 1.0)),
-                'retrieval_count': int(data.get('retrieval_count', 0)),
-                'status': data.get('status', 'active'),
-            }
-            if data.get('embedding_model'):
-                attrs['embedding_model'] = data.get('embedding_model')
-            if data.get('embedding_vector'):
-                attrs['embedding_vector'] = data.get('embedding_vector')
-
+            node_id, attrs, node_edges = parsed
             graph.add_node(node_id, **attrs)
-
-            relations = data.get('relations', [])
-            for rel in relations:
-                target_path = rel.get('target', '')
-                target_id = target_path.split('/')[-1].replace('.md', '')
-                edges_to_add.append(
-                    (
-                        node_id,
-                        target_id,
-                        {
-                            'type': rel.get('type', 'links'),
-                            'confidence': float(rel.get('confidence', 1.0)),
-                            'created_at': rel.get('created_at', datetime.now(UTC).isoformat()),
-                        },
-                    )
-                )
-        except Exception:
-            continue
+            edges_to_add.extend(node_edges)
 
     for u, v, attrs in edges_to_add:
         if graph.has_node(u) and graph.has_node(v):
@@ -1190,87 +1255,114 @@ def load_cognitive_map(persona_dir: Path) -> nx.DiGraph | None:
     return graph
 
 
+def _build_okf_relations(safe_graph: nx.DiGraph, node: str) -> list[dict[str, Any]]:
+    from tur.memory.consensus import ProvenancePolynomial
+
+    relations: list[dict[str, Any]] = []
+    now_iso = datetime.now(UTC).isoformat()
+    for successor in safe_graph.successors(node):
+        edge_data = safe_graph.edges[node, successor]
+        succ_data = safe_graph.nodes[successor]
+        succ_archived = (
+            succ_data.get('status', 'active') in ('archived', 'superseded', 'refuted')
+            or float(succ_data.get('confidence', 1.0)) <= 0.2
+        )
+        folder = 'archive' if succ_archived else 'active'
+        rel_entry: dict[str, Any] = {
+            'target': f'/concepts/{folder}/{successor}.md',
+            'type': edge_data.get('type', 'links'),
+            'confidence': float(edge_data.get('confidence', 1.0)),
+            'created_at': edge_data.get('created_at', now_iso),
+        }
+        if edge_data.get('provenance') is not None:
+            rel_entry['provenance'] = ProvenancePolynomial.coerce(edge_data['provenance']).to_dict()
+        if edge_data.get('source_confidences'):
+            rel_entry['source_confidences'] = edge_data['source_confidences']
+        if edge_data.get('conflict'):
+            rel_entry['conflict'] = True
+        if edge_data.get('jtms_branches'):
+            rel_entry['jtms_branches'] = edge_data['jtms_branches']
+        relations.append(rel_entry)
+    return relations
+
+
+def _build_okf_frontmatter(
+    node: str,
+    node_data: dict[str, Any],
+    final_status: str,
+    confidence: float,
+    relations: list[dict[str, Any]],
+) -> dict[str, Any]:
+    from tur.memory.consensus import ProvenancePolynomial
+    from tur.models import CURRENT_STORAGE_SCHEMA_VERSION
+
+    frontmatter: dict[str, Any] = {
+        'schema_version': int(node_data.get('schema_version', CURRENT_STORAGE_SCHEMA_VERSION)),
+        'type': 'L2 Concept',
+        'title': node.replace('-', ' ').title(),
+        'description': node_data.get('content', '').splitlines()[0][:100] if node_data.get('content') else '',
+        'tags': node_data.get('tags', []),
+        'timestamp': node_data.get('updated_at', datetime.now(UTC).isoformat()),
+        'node_type': node_data.get('type', 'Concept'),
+        'sources': node_data.get('sources', []),
+        'confidence': confidence,
+        'retrieval_count': int(node_data.get('retrieval_count', 0)),
+        'pinned': bool(node_data.get('pinned', False)),
+        'status': final_status,
+    }
+    for key in ('embedding_model', 'embedding_vector', 'source_confidences', 'jtms_justifications'):
+        if node_data.get(key):
+            frontmatter[key] = node_data[key]
+    for pkey in ('provenance', 'historical_provenance'):
+        if node_data.get(pkey) is not None:
+            frontmatter[pkey] = ProvenancePolynomial.coerce(node_data[pkey]).to_dict()
+    if node_data.get('decay_rate') is not None:
+        frontmatter['decay_rate'] = float(node_data['decay_rate'])
+    for flag in ('jtms_dilemma', 'annihilated'):
+        if node_data.get(flag):
+            frontmatter[flag] = True
+    if relations:
+        frontmatter['relations'] = relations
+    return frontmatter
+
+
 def save_l2_graph_to_okf(graph: nx.DiGraph, persona_dir: Path):
     """Saves every L2 concept node to its own OKF file under active or archive concepts folders."""
+    from tur.memory.consensus import serialize_graph_for_storage
+
+    safe_graph = serialize_graph_for_storage(graph)
     active_dir = persona_dir / 'concepts' / 'active'
     archive_dir = persona_dir / 'concepts' / 'archive'
 
     active_dir.mkdir(parents=True, exist_ok=True)
     archive_dir.mkdir(parents=True, exist_ok=True)
 
-    # Clean up existing files in OKF folders
-    for f in active_dir.glob('*.md'):
-        with contextlib.suppress(Exception):
-            os.chmod(f, stat.S_IRUSR | stat.S_IWUSR)
-            f.unlink()
-    for f in archive_dir.glob('*.md'):
-        with contextlib.suppress(Exception):
-            os.chmod(f, stat.S_IRUSR | stat.S_IWUSR)
-            f.unlink()
+    for folder in (active_dir, archive_dir):
+        for f in folder.glob('*.md'):
+            with contextlib.suppress(Exception):
+                os.chmod(f, stat.S_IRUSR | stat.S_IWUSR)
+                f.unlink()
 
-    for node in graph.nodes:
-        node_data = graph.nodes[node]
+    for node in safe_graph.nodes:
+        node_data = safe_graph.nodes[node]
         confidence = float(node_data.get('confidence', 1.0))
         status = node_data.get('status', 'active')
 
-        if status in ['archived', 'superseded'] or confidence <= 0.2:
+        if status in ('archived', 'superseded', 'refuted') or confidence <= 0.2:
             target_dir = archive_dir
-            final_status = status if status in ['archived', 'superseded'] else 'archived'
+            final_status = status if status in ('archived', 'superseded', 'refuted') else 'archived'
         else:
             target_dir = active_dir
-            final_status = 'active'
+            final_status = status if status == 'conditioned' else 'active'
 
-        relations = []
-        for successor in graph.successors(node):
-            edge_data = graph.edges[node, successor]
-            succ_data = graph.nodes[successor]
-            succ_confidence = float(succ_data.get('confidence', 1.0))
-            succ_status = succ_data.get('status', 'active')
-
-            if succ_status in ['archived', 'superseded'] or succ_confidence <= 0.2:
-                target_path = f'/concepts/archive/{successor}.md'
-            else:
-                target_path = f'/concepts/active/{successor}.md'
-
-            relations.append(
-                {
-                    'target': target_path,
-                    'type': edge_data.get('type', 'links'),
-                    'confidence': float(edge_data.get('confidence', 1.0)),
-                    'created_at': edge_data.get('created_at', datetime.now(UTC).isoformat()),
-                }
-            )
-
-        from tur.models import CURRENT_STORAGE_SCHEMA_VERSION
-
-        frontmatter = {
-            'schema_version': int(node_data.get('schema_version', CURRENT_STORAGE_SCHEMA_VERSION)),
-            'type': 'L2 Concept',
-            'title': node.replace('-', ' ').title(),
-            'description': node_data.get('content', '').splitlines()[0][:100] if node_data.get('content') else '',
-            'tags': node_data.get('tags', []),
-            'timestamp': node_data.get('updated_at', datetime.now(UTC).isoformat()),
-            'node_type': node_data.get('type', 'Concept'),
-            'sources': node_data.get('sources', []),
-            'confidence': confidence,
-            'retrieval_count': int(node_data.get('retrieval_count', 0)),
-            'pinned': bool(node_data.get('pinned', False)),
-            'status': final_status,
-        }
-        if node_data.get('embedding_model'):
-            frontmatter['embedding_model'] = node_data.get('embedding_model')
-        if node_data.get('embedding_vector'):
-            frontmatter['embedding_vector'] = node_data.get('embedding_vector')
-
-        if relations:
-            frontmatter['relations'] = relations
+        relations = _build_okf_relations(safe_graph, node)
+        frontmatter = _build_okf_frontmatter(node, node_data, final_status, confidence, relations)
 
         yaml_part = yaml.dump(frontmatter, sort_keys=False, default_flow_style=False)
         body = f'# Details\n\n{node_data.get("content", "")}\n'
         okf_content = f'---\n{yaml_part}---\n\n{body}'
 
         file_path = target_dir / f'{node}.md'
-
         fd, tmp_path = tempfile.mkstemp(dir=target_dir, prefix=f'{node}.tmp.')
         try:
             with open(fd, 'w', encoding='utf-8') as f:
@@ -1302,6 +1394,8 @@ def run_introspection(
     Loads L1 memories and persona compaction config, executes the configured strategy
     (monolithic, chain, or assembly), persists the L2 graph atomically, and subsumes L1 files.
     """
+    from tur.memory.consensus import save_cognitive_map
+
     compaction_lock = persona_dir / '.locks' / 'compaction.lock'
     with state_lock(compaction_lock, timeout=HEAVY_LOCK_TIMEOUT_SECONDS):
         kg_path = persona_dir / 'knowledge_graph.yaml'
@@ -1329,30 +1423,8 @@ def run_introspection(
         graph, context = assembly.execute(graph, context, progress_callback=progress_callback)
         graph.graph['introspection_strategy'] = assembly.strategy.value
 
-        # Persist L2 graph atomically
-        kg_temp_fd, kg_temp_path = tempfile.mkstemp(dir=persona_dir, prefix='kg.tmp.')
-        try:
-            graph_data = nx.node_link_data(graph)
-            yaml_content = yaml.dump(graph_data, sort_keys=False)
-            with open(kg_temp_fd, 'w', encoding='utf-8') as f:
-                f.write(str(yaml_content))
-                f.flush()
-                os.fsync(f.fileno())
-            if kg_path.exists():
-                with contextlib.suppress(Exception):
-                    os.chmod(kg_path, stat.S_IRUSR | stat.S_IWUSR)
-            os.replace(kg_temp_path, kg_path)
-        except Exception:
-            with contextlib.suppress(OSError):
-                os.remove(kg_temp_path)
-            raise
-
-        # Lock L2 file permissions to read-only
-        with contextlib.suppress(Exception):
-            os.chmod(kg_path, stat.S_IRUSR)
-
-        # Save L2 graph as OKF markdown files
-        save_l2_graph_to_okf(graph, persona_dir)
+        # Persist L2 graph atomically (knowledge_graph.yaml + OKF concepts/)
+        save_cognitive_map(graph, persona_dir)
 
         # Compaction handoff: move subsumed L1 files
         memory_manager = MemoryManager(base_dir=persona_dir)

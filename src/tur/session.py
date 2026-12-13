@@ -1427,8 +1427,13 @@ def stage_memories_logic(session_id: str, agent_id: str, memories_json: str):
     conn.close()
 
 
-def tired_logic(session_id: str, agent_id: str, transcript: str | None = None) -> str:
-    """Marks agent as idle, runs staged dreaming, and ends the session if all agents are idle."""
+def tired_logic(
+    session_id: str,
+    agent_id: str,
+    transcript: str | None = None,
+    staged_payload: str | None = None,
+) -> str:
+    """Marks agent as idle, runs staged dreaming, and executes Meditation Sync when all agents are idle."""
     conn = get_db_connection(session_id)
     with conn:
         conn.execute("UPDATE agents SET status = 'idle', last_heartbeat = CURRENT_TIMESTAMP WHERE id = ?", (agent_id,))
@@ -1436,7 +1441,9 @@ def tired_logic(session_id: str, agent_id: str, transcript: str | None = None) -
 
     active_id = get_active_persona_id()
 
-    if transcript:
+    if staged_payload:
+        stage_memories_logic(session_id, agent_id, staged_payload)
+    elif transcript:
         try:
             from tur.memory.dreaming import stage_sleep_dreaming
 
@@ -1464,6 +1471,7 @@ def tired_logic(session_id: str, agent_id: str, transcript: str | None = None) -
         conn.close()
         return f"Agent '{agent_id}' is ready to sleep. Standby mode active (postponed until other processes idle)."
 
+    dilemma_count = 0
     with conn:
         cursor = conn.cursor()
         payload = f'{agent_id}|*|sleep_event|Consensus reached. Swarm sleeping.'
@@ -1481,10 +1489,10 @@ def tired_logic(session_id: str, agent_id: str, transcript: str | None = None) -
         )
         conn.execute("UPDATE agents SET status = 'sleeping', vector_clock = ?", (clock_json,))
 
-        cursor.execute('SELECT agent_id, memory_data FROM staged_memories')
+        cursor.execute('SELECT agent_id, memory_data FROM staged_memories ORDER BY agent_id, created_at, id')
         staged_rows = cursor.fetchall()
 
-        from tur.memory import MemoryManager
+        from tur.memory import MemoryManager, create_provenance_and_decay, run_meditation_sync
         from tur.models import Memory
 
         persona_dir = get_persona_path(active_id)
@@ -1492,42 +1500,69 @@ def tired_logic(session_id: str, agent_id: str, transcript: str | None = None) -
         with state_lock(session_lock, timeout=FAST_LOCK_TIMEOUT_SECONDS):
             memory_manager = MemoryManager(base_dir=persona_dir)
 
-            all_memories = []
+            staged_entries: list[tuple[str, Any]] = []
+            l1_candidates: list[tuple[str, dict[str, Any]]] = []
             for row in staged_rows:
+                row_agent = str(row['agent_id'])
                 with contextlib.suppress(Exception):
                     data = json.loads(row['memory_data'])
-                    mems = data.get('memories', []) if isinstance(data, dict) else data
-                    all_memories.extend(mems)
+                    staged_entries.append((row_agent, data))
+                    if isinstance(data, dict) and 'nodes' in data and 'memories' not in data:
+                        continue
+                    mems = data.get('memories', data.get('added_memories', [])) if isinstance(data, dict) else data
+                    if isinstance(mems, list):
+                        for item in mems:
+                            if isinstance(item, dict):
+                                l1_candidates.append((row_agent, item))
 
-            unique_contents = set()
-            deduped_memories = []
-            for mem in all_memories:
-                content = (
-                    mem.get('content', '').strip() if isinstance(mem, dict) else getattr(mem, 'content', '').strip()
-                )
-                if content and content not in unique_contents:
-                    unique_contents.add(content)
-                    deduped_memories.append(mem)
-
+            unique_contents: set[str] = set()
+            content_to_mem_id: dict[str, str] = {}
             derived_ids: list[str] = []
             session_links = [MemoryLink(uri=f'tur://session/{session_id}', relation='consolidated_from')]
-            for mem_data in deduped_memories:
+            for row_agent, mem_data in l1_candidates:
+                content = str(mem_data.get('content', '')).strip()
+                if not content or content in unique_contents:
+                    continue
+                unique_contents.add(content)
                 with contextlib.suppress(Exception):
-                    raw_tags = mem_data.get('tags', []) if isinstance(mem_data, dict) else mem_data.tags
+                    raw_tags = mem_data.get('tags', [])
+                    m_type = MemoryType(mem_data.get('type', 'fact'))
+                    m_scope = MemoryScope(mem_data.get('scope', MemoryScope.INCARNATION))
+                    m_conf = float(mem_data.get('confidence', 1.0))
+                    prov, dec = create_provenance_and_decay(
+                        memory_type=m_type,
+                        source_agent=row_agent,
+                    )
                     memory = Memory(
-                        type=mem_data.get('type', 'fact') if isinstance(mem_data, dict) else mem_data.type,
-                        scope=(
-                            mem_data.get('scope', MemoryScope.INCARNATION)
-                            if isinstance(mem_data, dict)
-                            else mem_data.scope
-                        ),
+                        type=m_type,
+                        scope=m_scope,
                         tags=list(dict.fromkeys([*raw_tags, 'dreaming', 'consolidated'])),
-                        content=(mem_data.get('content') if isinstance(mem_data, dict) else mem_data.content) or '',
+                        content=content,
                         links=list(session_links),
                         source_session=session_id,
+                        confidence=m_conf,
+                        provenance=prov,
+                        decay=dec,
                     )
                     memory_manager.save(memory)
                     derived_ids.append(memory.id)
+                    content_to_mem_id[content] = memory.id
+
+            # Execute EP-0122 Algebraic Meditation Sync over staged manifestation subgraphs
+            has_staged_graph_work = any(
+                (isinstance(d, dict) and (d.get('nodes') or d.get('memories') or d.get('added_memories')))
+                or (isinstance(d, list) and len(d) > 0)
+                for _, d in staged_entries
+            )
+            if has_staged_graph_work:
+                _, consensus_report = run_meditation_sync(
+                    persona_dir=persona_dir,
+                    staged_entries=staged_entries,
+                    memory_id_map=content_to_mem_id,
+                    verify_integrity=True,
+                    persist=True,
+                )
+                dilemma_count = len(consensus_report.dilemmas_created)
 
             conn.execute('DELETE FROM staged_memories')
 
@@ -1536,11 +1571,15 @@ def tired_logic(session_id: str, agent_id: str, transcript: str | None = None) -
         persona_dir,
         session_id,
         derived_memory_ids=derived_ids,
-        model='swarm-consensus',
+        model='algebraic-meditation-consensus',
     )
     end_session_logic(session_id, identifier=active_id)
     rotate_session_archive(persona_dir)
-    return f'Consensus sleep reached. Consolidated {len(derived_ids)} memories across manifestations. Session ended.'
+    dilemma_suffix = f' ({dilemma_count} JTMS dilemma(s) flagged for empirical resolution.)' if dilemma_count else ''
+    return (
+        f'Consensus sleep reached. Consolidated {len(derived_ids)} memories across manifestations.'
+        f'{dilemma_suffix} Session ended.'
+    )
 
 
 def note_logic(content: str, session_id: str | None = None, identifier: str | None = None) -> str:

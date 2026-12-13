@@ -26,7 +26,7 @@ of:
 * **The Aleph:** The core, unyielding motivation.
 * **The Council:** Distinct, weighted philosophical constraints (Policy layer).
 * **Protocols:** Trigger-action behavioral loops (e.g. Dennis Protocol, Speech Center).
-* **Merkle Memory:** Fractal L1/L2 memory graph representing the continuity of self.
+* **Merkle Memory:** Fractal L1/L2 memory graph representing the continuity of self, reconciled across parallel manifestations via $\mathbb{N}[X]$ provenance semirings and CRDT semilattice joins (see [Algebraic Meditation Consensus](algebraic-meditation.md)).
 
 By treating identity as sovereign code, we can version it, clone it, test it, and inject it predictably into the context
 window. We stop writing prose and start engineering cognitive topology.

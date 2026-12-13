@@ -33,6 +33,7 @@ from tur.memory import (
     format_diff_json,
     format_diff_terminal,
     format_graph_as_mermaid,
+    inspect_node_provenance,
     load_persona_introspection_context,
     resolve_introspection_strategy,
     run_introspection,
@@ -1377,14 +1378,22 @@ app.add_typer(task_app, name='task')
 
 @app.command()
 def tired(
-    agent_id: str | None = typer.Option(None, help='The agent ID.'),
-    session_id: str | None = typer.Option(None, help=HELP_SESSION_ID_OPT),
-    transcript: str | None = typer.Option(None, help='Optional chat log transcript content.'),
+    agent_id: Annotated[str | None, typer.Option(help='The agent ID.')] = None,
+    session_id: Annotated[str | None, typer.Option(help=HELP_SESSION_ID_OPT)] = None,
+    transcript: Annotated[str | None, typer.Option(help='Optional chat log transcript content.')] = None,
+    staged_payload: Annotated[
+        str | None,
+        typer.Option(
+            '--staged-payload',
+            '--commit',
+            help='Optional structured JSON payload (graph or memory list) to stage for Meditation Sync.',
+        ),
+    ] = None,
 ):
-    """Transition agent to idle, runs staged dreaming, and evaluates sleep consensus."""
+    """Transition agent to idle, stage discoveries, and execute Meditation Sync on sleep consensus."""
     try:
         active_agent, sess_id = resolve_cli_context(agent_id, session_id)
-        res = session.tired_logic(sess_id, active_agent, transcript)
+        res = session.tired_logic(sess_id, active_agent, transcript, staged_payload=staged_payload)
         console.print(f'[green]{res}[/green]')
     except Exception as e:
         console.print(f'[red]Error executing tired command: {e}[/red]')
@@ -1626,6 +1635,76 @@ def scaffold_cmd(
     run_scaffold_cli(format=format, output=output, force=force)
 
 
+def _render_provenance_panel(info: dict) -> Panel:
+    """Build a Rich Panel displaying an L2 node's N[X] provenance and JTMS metadata."""
+    table = Table(box=box.SIMPLE, show_header=False, padding=(0, 1))
+    table.add_column('Field', style='bold cyan', no_wrap=True)
+    table.add_column('Value', style='white')
+
+    table.add_row('Node ID', str(info['node_id']))
+    table.add_row('Type / Status', f"{info['type']} [dim]({info['status']})[/dim]")
+    table.add_row('Confidence', f"{info['confidence']:.4f}")
+    table.add_row('Pinned', 'yes' if info['pinned'] else 'no')
+    decay_val = info.get('decay_rate')
+    decay_str = f'{decay_val}' if decay_val is not None else 'default'
+    boundary_str = 'yes (decay_rate=0.0)' if info['is_apophatic_boundary'] else f'no (decay_rate={decay_str})'
+    table.add_row('Apophatic Boundary', boundary_str)
+    table.add_row('Content', str(info['content']))
+    table.add_row('', '')
+    table.add_row('Provenance N[X]', f"[bold green]{info['provenance']}[/bold green]")
+    manifestations = ', '.join(info['manifestations']) if info['manifestations'] else 'none'
+    table.add_row('Manifestations', manifestations)
+    table.add_row('Support / Degree', f"{info['total_support']} / {info['degree']}")
+    if info.get('historical_provenance'):
+        table.add_row('Historical N[X]', f"[yellow]{info['historical_provenance']}[/yellow]")
+    if info.get('source_confidences'):
+        conf_pairs = ', '.join(f'{k}={v:.3f}' for k, v in sorted(info['source_confidences'].items()))
+        table.add_row('Source Confidences', conf_pairs)
+
+    justifications = info.get('jtms_justifications') or []
+    if justifications:
+        j_lines = [
+            f"{j.get('assertion_id')}: IN={j.get('in_list', [])} OUT={j.get('out_list', [])} ({j.get('status', 'IN')})"
+            for j in justifications
+        ]
+        table.add_row('JTMS Justifications', '\n'.join(j_lines))
+
+    if info.get('related_dilemmas'):
+        table.add_row('Related Dilemmas', ', '.join(info['related_dilemmas']))
+    if info.get('incoming_relations'):
+        inc = ', '.join(f"{r['source']} -[{r['type']}]->" for r in info['incoming_relations'])
+        table.add_row('Incoming', inc)
+    if info.get('outgoing_relations'):
+        out = ', '.join(f"-[{r['type']}]-> {r['target']}" for r in info['outgoing_relations'])
+        table.add_row('Outgoing', out)
+
+    return Panel(table, title=f"[bold]Provenance Inspection: {info['node_id']}[/bold]", border_style='cyan')
+
+
+def inspect_provenance_cmd(
+    node_id: Annotated[str, typer.Argument(help='The L2 Cognitive Map node ID or unique prefix to inspect.')],
+    identifier: Annotated[str | None, typer.Argument(help=HELP_PERSONA_ARG)] = None,
+    json_output: Annotated[
+        bool, typer.Option('--json', '-j', help='Output provenance inspection as structured JSON.')
+    ] = False,
+) -> None:
+    """Inspect the N[X] provenance polynomial and JTMS justifications of an L2 node."""
+    try:
+        active_id = persona.get_active_persona_id(identifier)
+        persona_dir = persona.get_persona_path(active_id)
+        info = inspect_node_provenance(persona_dir, node_id)
+    except Exception as e:
+        if json_output:
+            emit_json_error(type(e).__name__, str(e))
+        console.print(f'[red]Error inspecting provenance: {e}[/red]')
+        raise typer.Exit(code=1) from e
+
+    if json_output:
+        console.print(json.dumps(info, indent=2, default=str))
+        return
+    console.print(_render_provenance_panel(info))
+
+
 memory_app = typer.Typer(
     help='Epistemic memory ledger and cognitive graph (Tier 2).',
     no_args_is_help=True,
@@ -1635,6 +1714,7 @@ memory_app.command('learn')(learn)
 memory_app.command('diff')(diff)
 memory_app.command('introspect')(introspect)
 memory_app.command('verify')(verify)
+memory_app.command('provenance')(inspect_provenance_cmd)
 
 # Domain Sub-app Registrations
 app.add_typer(note_app, name='note')
@@ -1642,6 +1722,9 @@ app.add_typer(board_app, name='board')
 app.add_typer(message_app, name='message')
 app.add_typer(agent_app_sub, name='agent')
 app.add_typer(memory_app, name='memory')
+
+# Top-level diagnostic alias per EP-0122
+app.command('inspect-provenance')(inspect_provenance_cmd)
 
 # Shortcuts
 app.command('read-notes', hidden=True)(note_read_cmd)

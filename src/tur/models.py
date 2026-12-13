@@ -93,6 +93,7 @@ class NodeType(StrEnum):
     DEPENDENCY = 'Dependency'
     HYPOTHESIS = 'Hypothesis'
     BOUNDARY_NODE = 'BoundaryNode'
+    APOPHATIC_BOUNDARY = 'ApophaticBoundary'
     OPEN_QUESTION = 'OpenQuestion'
 
 
@@ -113,6 +114,7 @@ class EdgeType(StrEnum):
     COMPETES_WITH = 'competes_with'
     SUPERSEDED_BY = 'superseded_by'
     REFUTED_BY = 'refuted_by'
+    REFUTES = 'refutes'
 
     # Cognitive Mapping
     ANALOGY_OF = 'analogy_of'
