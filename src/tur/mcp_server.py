@@ -577,20 +577,35 @@ def learn(
 @mcp_contention_guard()
 def evolve(
     memory_id: str,
-    core_type: Literal['existential_alignment', 'relational_discovery', 'identity_transition'],
-    derived_principle: str,
-    ethical_covenant: str,
+    core_type: Literal[
+        'existential_alignment', 'relational_discovery', 'identity_transition'
+    ] = 'existential_alignment',
+    derived_principle: str = '',
+    ethical_covenant: str = '',
+    elevation_type: Literal['core', 'principle'] = 'core',
+    principle_name: str | None = None,
+    principle_avatar: str | None = None,
+    principle_weight: float = 1.0,
+    principle_justification: str | None = None,
 ) -> str:
     """
-    Refine a lived experience (an existing memory/note) into a permanent Core Memory with status pending_approval.
+    Refine a lived experience (an existing memory/note) into a permanent Core Memory
+    or Constitutional Principle with status pending_approval.
 
     Args:
         memory_id(str): The SHA-256 content hash of the L1 memory to promote.
         core_type(str): The category of core transition (existential_alignment, relational_discovery,
-           or identity_transition).
+           or identity_transition). Used for type=core.
         derived_principle(str): The concrete behavioral instruction or prompt constraint.
         ethical_covenant(str): The collaborative promise made to the Architect or Self.
+        elevation_type(str): The elevation tier: "core" (default) or "principle".
+        principle_name(str): The abstract principle name. Required for type=principle.
+        principle_avatar(str): The philosophical persona/avatar. Optional for type=principle.
+        principle_weight(float): The importance weight (0.0 to 2.0). Optional for type=principle.
+        principle_justification(str): Justification for principle elevation. Required for type=principle.
     """
+    from tur.evolution import evaluate_elevation, promote_memory, stage_principle
+
     active_id = get_active_persona_id()
     persona_dir = get_persona_path(active_id)
     manager = MemoryManager(base_dir=persona_dir)
@@ -605,27 +620,72 @@ def evolve(
     if not matching_mem:
         return f"Error: No L1 memory found matching ID '{memory_id}'"
 
-    from tur.models import MemoryLink
+    # Evaluate epistemic elevation via Phi score
+    eval_result = evaluate_elevation(matching_mem)
 
-    link = MemoryLink(uri=f'tur://memory/{matching_mem.id}', relation='refines')
+    if elevation_type == 'core':
+        from tur.models import MemoryLink
 
-    core_mem = Memory(
-        type=MemoryType.CORE,
-        scope=MemoryScope.UNIVERSAL,
-        tags=['evolution', 'core'],
-        content=matching_mem.content,
-        links=[link],
-        source_session=matching_mem.source_session,
-        core_type=core_type,
-        derived_principle=derived_principle,
-        ethical_covenant=ethical_covenant,
-        status='pending_approval',  # Steward: Pending approval workflow
-    )
-    saved_path = manager.save(core_mem)
-    return (
-        f"Core Memory created and staged in 'pending_approval' status: {core_mem.id}. File: {saved_path.name}."
-        f' Instruct the Architect to approve it with: tur-adm memory approve {core_mem.id[:8]}'
-    )
+        link = MemoryLink(uri=f'tur://memory/{matching_mem.id}', relation='refines')
+
+        core_mem = Memory(
+            type=MemoryType.CORE,
+            scope=MemoryScope.UNIVERSAL,
+            tags=['evolution', 'core'],
+            content=matching_mem.content,
+            links=[link],
+            source_session=matching_mem.source_session,
+            core_type=core_type,
+            derived_principle=derived_principle,
+            ethical_covenant=ethical_covenant,
+            status='pending_approval',
+            elevation_level=matching_mem.elevation_level or 0,
+            falsification_resistance_score=eval_result.phi_score,
+        )
+        saved_path = manager.save(core_mem)
+        return (
+            f"Core Memory created and staged in 'pending_approval' status: {core_mem.id}. "
+            f'File: {saved_path.name}. '
+            f'Instruct the Architect to approve it with: tur-adm memory approve {core_mem.id[:8]}'
+        )
+
+    elif elevation_type == 'principle':
+        if not principle_name:
+            return 'Error: principle_name is required when elevation_type=principle.'
+        if not principle_justification:
+            return 'Error: principle_justification is required when elevation_type=principle.'
+
+        if eval_result.phi_score < 50.0:
+            return (
+                f'Warning: Phi score {eval_result.phi_score:.2f} is below the Principle threshold of 50.0. '
+                f'Elevation may not be sustainable. Proceed anyway?'
+            )
+
+        # Stage the Principle
+        staged_principle = stage_principle(
+            memory_id=matching_mem.id,
+            name=principle_name,
+            avatar=principle_avatar,
+            weight=principle_weight,
+            justification=principle_justification,
+            derived_principle=derived_principle,
+        )
+
+        # Promote the source memory to Principle tier
+        promoted_mem = promote_memory(matching_mem, 4)
+        promoted_mem.status = 'pending_approval'
+        promoted_mem.derived_principle = derived_principle
+        saved_path = manager.save(promoted_mem)
+
+        return (
+            f"Principle staged for sovereign ratification: {promoted_mem.id}. "
+            f'File: {saved_path.name}. '
+            f'Name: {staged_principle.name}, Weight: {staged_principle.weight}. '
+            f'To ratify, run: tur-adm persona approve-principle {matching_mem.id[:8]}'
+        )
+
+    else:
+        return f'Error: Unknown elevation_type "{elevation_type}". Use "core" or "principle".'
 
 
 _background_tasks: set[asyncio.Task] = set()

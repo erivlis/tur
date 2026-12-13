@@ -2,7 +2,7 @@
 title: "EP-0138: Dynamic Epistemic Elevation and Principle Crystallization Lifecycle"
 description: "Formalizes the continuous Epistemological Ladder from empirical facts to constitutional principles, introducing falsification scoring (Φ), principle staging (tur evolve --type principle), and dynamic Cp recalculation."
 icon: lucide/trending-up
-status: draft
+status: Implemented
 ---
 
 # EP-0138: Dynamic Epistemic Elevation and Principle Crystallization Lifecycle
@@ -184,3 +184,20 @@ Upon constitutional ratification:
 
 * **2026-08-28:**
     * Initial Draft authored based on the August 28, 2026 Architectural Crystallization.
+* **2026-12-13:**
+    * Implemented (status Draft -> Implemented).
+    * Created `src/tur/evolution.py` with `compute_phi()` (Falsification Resistance Score),
+      `evaluate_elevation()` (tier promotion evaluation), `promote_memory()` (tier promotion),
+      and `stage_principle()` (principle staging for sovereign ratification).
+    * Extended `Memory` model with `falsification_resistance_score`, `elevation_level`,
+      `corroboration_count`, `refutation_count`, and `degree_centrality` fields.
+    * Extended `tur evolve` CLI command with `--type principle` option and supporting
+      `--principle-name`, `--principle-avatar`, `--principle-weight`, `--principle-justification`
+      options.
+    * Added `tur-adm persona pending-principles` and `tur-adm persona approve-principle`
+      admin CLI commands for sovereign principle ratification.
+    * Extended MCP `evolve` tool with `elevation_type`, `principle_name`, `principle_avatar`,
+      `principle_weight`, `principle_justification` parameters.
+    * Added `CognitiveMetrics.compute_betti_numbers()` and `betti_0`/`betti_1`/`betti_2`
+      fields to `MetricsReport` (cross-referenced from EP-0139).
+    * 22 tests in `tests/test_evolution.py`; full suite 551 passed, ruff clean.

@@ -186,6 +186,26 @@ class Memory(BaseModel):
     )
     status: str | None = Field(default='active', description='active, pending_approval, superseded, or falsified')
 
+    # Epistemic Elevation fields (EP-0138)
+    falsification_resistance_score: float = Field(
+        default=0.0, description='Phi score: corroboration - refutation_penalty + alpha * degree_centrality'
+    )
+    elevation_level: int = Field(
+        default=0,
+        ge=0,
+        le=4,
+        description='Epistemological tier: 0=fact, 1=insight, 2=axiom, 3=core, 4=principle',
+    )
+    corroboration_count: int = Field(
+        default=0, ge=0, description='Number of corroborating observations across sessions'
+    )
+    refutation_count: int = Field(
+        default=0, ge=0, description='Number of refutation events against this memory'
+    )
+    degree_centrality: float = Field(
+        default=0.0, ge=0.0, description='Graph centrality measure in the L2 Cognitive Map'
+    )
+
     # Provenance & Staleness Decay fields
     confidence: float = Field(default=1.0, ge=0.0, le=1.0, description='Confidence score in [0.0, 1.0]')
     provenance: MemoryProvenance | None = Field(default=None, description='Observation provenance and temporal anchor')

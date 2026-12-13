@@ -286,9 +286,9 @@ The maturation of the 100-series proposals produces eight emergent architectural
       (`AGENTS.md`) from sovereign persona identity (`CONSTITUTION.md`), reducing Turn Zero wake context by 73%.
     * **Contract-Driven Cognitive Skills and the Pluggable Forge Architecture (EP-0137) [Status: Implemented]:** Establishing
       typed Pydantic I/O contracts for cognitive workflows (persona forging, dreaming, verification) with pluggable skills.
-    * **Dynamic Epistemic Elevation and Principle Crystallization Lifecycle (EP-0138) [Status: Draft]:** Formalizing the
+    * **Dynamic Epistemic Elevation and Principle Crystallization Lifecycle (EP-0138) [Status: Implemented]:** Formalizing the
       Epistemological Ladder from empirical facts to constitutional principles, introducing falsification scoring ($\Phi$),
-      and dynamic $C_p$ recalculation.
+      principle staging, and dynamic $C_p$ recalculation.
     * **Substrate Acceleration, Merkle Invalidation Caching, and Jittered Lock Backoff (EP-0140) [Status: Final]:** Optimizing
       runtime performance with $\mathcal{O}(1)$ Merkle root memory caching, pre-compiled template AST memoization, and
       decorrelated jitter lock backoff.

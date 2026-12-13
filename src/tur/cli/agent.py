@@ -1583,9 +1583,34 @@ def evolve(
     ),
     principle: str = typer.Option(..., help='The concrete behavioral constraint/instruction (derived principle).'),
     covenant: str = typer.Option(..., help='The ethical commitment/promise to the user or self.'),
+    elevation_type: str = typer.Option(
+        'core',
+        help='Elevation tier: "core" (Core Memory) or "principle" (Constitutional Principle).',
+    ),
+    principle_name: str | None = typer.Option(
+        None, help='The abstract principle name (e.g., "Epistemic Provenance"). Required for type=principle.'
+    ),
+    principle_avatar: str | None = typer.Option(
+        None, help='The philosophical persona/avatar (e.g., "Spinoza"). Required for type=principle.'
+    ),
+    principle_weight: float = typer.Option(
+        1.0, help='The importance weight (0.0 to 2.0). Required for type=principle.'
+    ),
+    principle_justification: str | None = typer.Option(
+        None, help='Justification for principle elevation. Required for type=principle.'
+    ),
     identifier: str | None = typer.Argument(None, help=HELP_PERSONA_ARG),
 ):
-    """Refine a lived experience (an existing memory or note) into a Core Memory with status pending_approval."""
+    """Refine a lived experience (an existing memory or note) into a Core Memory or Constitutional Principle.
+
+    By default (--type core), promotes a memory to Core Memory with 'pending_approval' status.
+    With --type principle, stages a Constitutional Principle for sovereign human ratification
+    via 'tur-adm persona approve-principle'.
+
+    EP-0138: Dynamic Epistemic Elevation and Principle Crystallization Lifecycle.
+    """
+    from tur.evolution import evaluate_elevation, promote_memory, stage_principle
+
     active_id = persona.get_active_persona_id(identifier)
     persona_dir = persona.get_persona_path(active_id)
     memory_manager = MemoryManager(base_dir=persona_dir)
@@ -1601,26 +1626,91 @@ def evolve(
         console.print(f"[red]Error: No memory found matching ID '{memory_id}'[/red]")
         raise typer.Exit(code=1)
 
-    # Create a link from the new Core memory to the original L1 memory
-    link = MemoryLink(uri=f'tur://memory/{matching_mem.id}', relation='refines')
+    # Evaluate epistemic elevation via Phi score
+    eval_result = evaluate_elevation(matching_mem)
+    console.print(f'[dim]Phi score: {eval_result.phi_score:.2f} - {eval_result.reason}[/dim]')
 
-    # Create the new CORE memory
-    core_mem = Memory(
-        type=MemoryType.CORE,
-        scope=MemoryScope.UNIVERSAL,
-        tags=['evolution', 'core'],
-        content=matching_mem.content,  # Content is the lived context of the original experience
-        links=[link],
-        source_session=matching_mem.source_session,
-        core_type=core_type,
-        derived_principle=principle,
-        ethical_covenant=covenant,
-        status='pending_approval',  # Steward: Pending approval workflow
-    )
+    if elevation_type == 'core':
+        # Create a link from the new Core memory to the original L1 memory
+        link = MemoryLink(uri=f'tur://memory/{matching_mem.id}', relation='refines')
 
-    saved_path = memory_manager.save(core_mem)
-    console.print(f"[green]Core Memory created and staged in 'pending_approval' status: {saved_path}[/green]")
-    console.print(f'To approve and activate this axiom, run: [bold]tur approve {core_mem.id[:8]}[/bold]')
+        # Create the new CORE memory
+        core_mem = Memory(
+            type=MemoryType.CORE,
+            scope=MemoryScope.UNIVERSAL,
+            tags=['evolution', 'core'],
+            content=matching_mem.content,
+            links=[link],
+            source_session=matching_mem.source_session,
+            core_type=core_type,
+            derived_principle=principle,
+            ethical_covenant=covenant,
+            status='pending_approval',
+            # Propagate elevation state
+            elevation_level=matching_mem.elevation_level or 0,
+            falsification_resistance_score=eval_result.phi_score,
+        )
+
+        saved_path = memory_manager.save(core_mem)
+        console.print(f"[green]Core Memory created and staged in 'pending_approval' status: {saved_path}[/green]")
+        console.print(f'To approve and activate this axiom, run: [bold]tur approve {core_mem.id[:8]}[/bold]')
+
+    elif elevation_type == 'principle':
+        # Principle elevation requires sovereign human approval
+        if not principle_name:
+            console.print(
+                '[red]Error: --principle-name is required when --type principle.[/red]'
+            )
+            raise typer.Exit(code=1)
+        if not principle_justification:
+            console.print(
+                '[red]Error: --principle-justification is required when --type principle.[/red]'
+            )
+            raise typer.Exit(code=1)
+
+        # Check Phi threshold for Core Memory -> Principle
+        if eval_result.phi_score < 50.0:
+            console.print(
+                f'[yellow]Warning: Phi score {eval_result.phi_score:.2f} is below the '
+                f'Principle threshold of 50.0. Elevation may not be sustainable.[/yellow]'
+            )
+            if not typer.confirm('Proceed anyway?'):
+                raise typer.Exit(code=0)
+
+        # Stage the Principle for sovereign human ratification
+        staged_principle = stage_principle(
+            memory_id=matching_mem.id,
+            name=principle_name,
+            avatar=principle_avatar,
+            weight=principle_weight,
+            justification=principle_justification,
+            derived_principle=principle,
+        )
+
+        # Promote the source memory to Principle tier
+        promoted_mem = promote_memory(matching_mem, 4)
+        promoted_mem.status = 'pending_approval'
+        promoted_mem.derived_principle = principle
+        saved_path = memory_manager.save(promoted_mem)
+
+        console.print(
+            f"[green]Principle staged for sovereign ratification: {saved_path}[/green]"
+        )
+        console.print(f'  Name: {staged_principle.name}')
+        console.print(f'  Weight: {staged_principle.weight}')
+        console.print(f'  Justification: {principle_justification}')
+        console.print()
+        console.print(
+            'To ratify this principle into the persona constitution, run:'
+        )
+        console.print(
+            f'  [bold]tur-adm persona approve-principle {matching_mem.id[:8]}[/bold]'
+        )
+    else:
+        console.print(
+            f'[red]Error: Unknown elevation type "{elevation_type}". Use "core" or "principle".[/red]'
+        )
+        raise typer.Exit(code=1)
 
 
 @app.command(name='scaffold', help='Generate repository-level AI agent scaffolding (AGENTS.md or CLAUDE.md).')

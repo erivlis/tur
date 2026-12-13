@@ -794,6 +794,185 @@ def persona_import(
 
 
 # -----------------------------------------------------------------------------
+# EP-0138: Principle Crystallization Commands
+# -----------------------------------------------------------------------------
+
+
+@persona_app.command('pending-principles')
+@require_human
+def persona_pending_principles(
+    identifier: str | None = typer.Argument(
+        None, help='The name or UUID of the persona. If omitted, uses the default.'
+    ),
+) -> None:
+    """List Core Memories staged as Constitutional Principles awaiting ratification."""
+    try:
+        active_id = persona.get_active_persona_id(identifier)
+        persona_dir = persona.get_persona_path(active_id)
+        memory_manager = MemoryManager(base_dir=persona_dir)
+        all_mems = memory_manager.load_all()
+
+        pending = [
+            m
+            for m in all_mems
+            if getattr(m, 'status', None) == 'pending_approval'
+            and getattr(m, 'elevation_level', 0) >= 4
+        ]
+
+        if not pending:
+            console.print(f"[yellow]No pending principles for persona '{active_id}'.[/yellow]")
+            return
+
+        table = Table(title=f'Pending Principles ({active_id})', show_lines=True)
+        table.add_column('ID', style='dim')
+        table.add_column('Name', style='cyan')
+        table.add_column('Weight', style='green')
+        table.add_column('Justification', style='white')
+
+        for m in pending:
+            table.add_row(
+                str(m.id),
+                m.derived_principle or '(unnamed)',
+                f'{getattr(m, "falsification_resistance_score", 0.0):.1f}',
+                (m.ethical_covenant or '-')[:60],
+            )
+
+        console.print(table)
+        console.print()
+        console.print(
+            'To ratify a principle into the persona constitution, run:'
+        )
+        console.print('  [bold]tur-adm persona approve-principle <id>[/bold]')
+    except Exception as e:
+        handle_cli_error(e, 'Error listing pending principles')
+
+
+@persona_app.command('approve-principle')
+@require_human
+def persona_approve_principle(
+    memory_id: str = typer.Argument(
+        ..., help='The ID (hash) of the staged Core Memory principle to ratify.'
+    ),
+    identifier: str | None = typer.Argument(
+        None, help='The name or UUID of the persona. If omitted, uses the default.'
+    ),
+) -> None:
+    """Ratify a staged Core Memory as a Constitutional Principle into CONSTITUTION.md.
+
+    Requires sovereign human approval (Golem Protocol boundary).
+    """
+    try:
+        active_id = persona.get_active_persona_id(identifier)
+        persona_dir = persona.get_persona_path(active_id)
+        memory_manager = MemoryManager(base_dir=persona_dir)
+
+        all_mems = memory_manager.load_all()
+        matching_mem = next(
+            (
+                m
+                for m in all_mems
+                if m.id.startswith(memory_id)
+                and getattr(m, 'elevation_level', 0) >= 4
+                and getattr(m, 'status', None) == 'pending_approval'
+            ),
+            None,
+        )
+
+        if not matching_mem:
+            console.print(
+                f"[red]Error: No staged principle found matching ID '{memory_id}'[/red]"
+            )
+            raise typer.Exit(code=1)  # noqa: TRY301
+
+        # Read the current CONSTITUTION.md
+        constitution_md = persona_dir / 'CONSTITUTION.md'
+        persona_yaml = persona_dir / 'persona.yaml'
+
+        if constitution_md.exists():
+            constitution_text = constitution_md.read_text(encoding='utf-8')
+            pdata = persona.parse_constitution_markdown(constitution_text)
+            format_type = 'markdown'
+        elif persona_yaml.exists():
+            with open(persona_yaml, encoding='utf-8') as f:
+                pdata = yaml_safe_load(f) or {}
+            format_type = 'yaml'
+        else:
+            console.print(
+                f"[red]Error: No CONSTITUTION.md or persona.yaml found for '{active_id}'[/red]"
+            )
+            raise typer.Exit(code=1)  # noqa: TRY301
+
+        # Add the new principle
+        new_principle = {
+            'name': matching_mem.derived_principle or matching_mem.content[:80],
+            'avatar': 'epistemic_elevation',
+            'role': 'guardian',
+            'constraints': [matching_mem.ethical_covenant or ''],
+            'weight': 1.0,
+        }
+
+        existing_principles = pdata.get('principles', [])
+        if not isinstance(existing_principles, list):
+            existing_principles = []
+
+        # Check for duplicate
+        existing_names = [p.get('name', '') for p in existing_principles if isinstance(p, dict)]
+        if new_principle['name'] in existing_names:
+            console.print(
+                f"[yellow]Principle '{new_principle['name']}' already exists in the constitution.[/yellow]"
+            )
+            raise typer.Exit(code=0)  # noqa: TRY301
+
+        existing_principles.append(new_principle)
+        pdata['principles'] = existing_principles
+
+        # Write back
+        if format_type == 'markdown':
+            # Reconstruct the markdown with the new principle
+            # Simple approach: append principles as a section
+            lines = constitution_text.split('\n')
+            new_lines = []
+            for line in lines:
+                new_lines.append(line)
+
+            # Simple approach: append principles as a section
+            new_lines.append('')
+            new_lines.append('## Principles')
+            for p in existing_principles:
+                new_lines.append(f'- {p.get("name", "")}')
+                if p.get('avatar'):
+                    new_lines.append(f'  - avatar: {p["avatar"]}')
+                if p.get('role'):
+                    new_lines.append(f'  - role: {p["role"]}')
+                if p.get('constraints'):
+                    for c in p['constraints']:
+                        new_lines.append(f'  - constraint: {c}')
+                if p.get('weight'):
+                    new_lines.append(f'  - weight: {p["weight"]}')
+
+            constitution_md.write_text('\n'.join(new_lines), encoding='utf-8')
+        else:
+            with open(persona_yaml, 'w', encoding='utf-8') as f:
+                yaml.dump(pdata, f, sort_keys=False, default_flow_style=False)
+
+        # Mark the memory as active
+        matching_mem.status = 'active'
+        memory_manager.save(matching_mem)
+
+        console.print(
+            f"[green]Principle '{new_principle['name']}' ratified into the persona constitution.[/green]"
+        )
+        console.print(f'  Persona: {active_id}')
+        console.print(f'  Source memory: {matching_mem.id[:8]}')
+        console.print()
+        console.print(
+            'Constraint Dimensionality (Cp) will be recalculated on the next [bold]tur wake[/bold].'
+        )
+    except Exception as e:
+        handle_cli_error(e, 'Error approving principle')
+
+
+# -----------------------------------------------------------------------------
 # MEMORY COMMANDS GROUP
 # -----------------------------------------------------------------------------
 
