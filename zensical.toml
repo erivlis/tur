@@ -110,7 +110,8 @@ nav = [
         "reviews/REV-0007-EP-0144-council-review.md",
         "reviews/REV-0008-EP-0152-council-review.md",
         "reviews/REV-0009-EP-0125-council-review.md",
-        "reviews/REV-0010-EP-0123-council-review.md"
+        "reviews/REV-0010-EP-0123-council-review.md",
+        "reviews/REV-0011-EP-0151-council-review.md"
     ] },
     { "Philosophical Essays" = [
         "essays/index.md",
