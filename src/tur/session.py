@@ -1086,6 +1086,60 @@ read_signals_logic = read_messages_logic
 
 
 @db_retry()
+def get_signals_since(
+    session_id: str,
+    agent_id: str,
+    since_sequence: int = 0,
+    unread_only: bool = True,
+    limit: int = 50,
+) -> list[dict]:
+    """
+    Returns signals with sequence strictly greater than ``since_sequence`` for the given session.
+
+    Signals are scoped to the calling agent: a signal matches if its recipient is the agent,
+    the wildcard broadcast '*' , or a dotted sub-agent namespace of the agent (e.g. 'agent.B').
+    When ``unread_only`` is True, signals already acknowledged by the agent (present in
+    ``signal_reads``) are excluded. Results are ordered by sequence ascending and capped at
+    ``limit``. Intended for reactive watchers that need to poll for newly arrived signals.
+    """
+    if not is_safe_identifier(agent_id):
+        raise ValueError(f"Invalid agent ID: '{agent_id}'")
+
+    conn = get_db_connection(session_id)
+    cursor = conn.cursor()
+
+    query = """
+            SELECT s.id, s.sequence, s.timestamp, s.sender, s.recipient, s.type, s.content, s.vector_clock
+            FROM signals s
+            WHERE s.sequence > :since_sequence
+              AND (s.recipient = :agent_id OR s.recipient = '*' OR s.recipient LIKE :sub_pattern)
+    """
+    params: dict[str, Any] = {
+        'since_sequence': since_sequence,
+        'agent_id': agent_id,
+        'sub_pattern': f'{agent_id}.%',
+    }
+
+    if unread_only:
+        query += """
+            AND NOT EXISTS (
+                SELECT 1 FROM signal_reads r
+                WHERE r.signal_id = s.id AND r.agent_id = :agent_id
+            )
+        """
+
+    query += ' ORDER BY s.sequence ASC LIMIT :limit'
+    params['limit'] = limit
+
+    cursor.execute(query, params)
+    rows = cursor.fetchall()
+    results = [dict(row) for row in rows]
+
+    conn.close()
+    return results
+
+
+@db_retry()
 def ack_messages_logic(
     session_id: str,
     agent_id: str,

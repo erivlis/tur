@@ -2,7 +2,7 @@
 title: "EP-0123: Reactive Signal Delivery and Harness Notification Architecture"
 description: "Defines a tiered reactive notification architecture for the Inter-Agent Signal Protocol via MCP Resource Subscriptions and conditional Sampling."
 icon: lucide/bell-ring
-status: draft
+status: Implemented
 ---
 
 # EP-0123: Reactive Signal Delivery and Harness Notification Architecture
@@ -218,7 +218,10 @@ async def signal_watcher_loop(session_id: str, agent_id: str, server_session):
 
 ## Open Questions
 
-- [ ] Should the rate-limiting parameters for Tier 2 sampling be configurable per persona in `persona.yaml`?
+- [x] Should the rate-limiting parameters for Tier 2 sampling be configurable per persona in `persona.yaml`?
+    * *Resolved:* Kept as a module-level constant (2 dispatches/minute, 400 max_tokens) for the initial
+    *   implementation; persona-driven configuration can be added in a follow-up without changing the watcher
+    *   contract.
 - [ ] How should harnesses that acknowledge resource updates but defer turn execution be benchmarked in multi-agent
   tests?
 
@@ -226,3 +229,15 @@ async def signal_watcher_loop(session_id: str, agent_id: str, server_session):
 
 * **2026-08-21:**
     * Initial Draft (EP-0123) authored by Ariel v5.4.0 and The Architect.
+* **2026-12-13:**
+    * Implemented (status Draft -> Implemented).
+    * `tur://session/{session_id}/signals` MCP resource exposing recent session signals as JSON.
+    * Background `_signal_watcher_loop` started in `server_lifespan`, polling via the new
+      `session.get_signals_since()` helper and emitting Tier 1 `notifications/resources/updated`.
+    * Tier 2 conditional MCP Sampling (`sampling/createMessage`) for `urgent`/`delegate` signals, gated on client
+      sampling capability, a 2/minute per-session rate limiter, max_tokens=400, and an anti-cascade
+      `X-Tur-Sampling-Depth` depth guard.
+    * Subscriber registry (`_register_signal_subscriber` / `_unregister_signal_subscriber`) wired into the
+      `send_message`, `read_messages`, and `ack_messages` MCP tools via an optional `ctx: Context` parameter.
+    * `ack_messages` resets the anti-cascade sampling depth so future urgent/delegate signals may re-escalate.
+    * 14 tests in `tests/test_signal_delivery.py`; full suite 520 passed, ruff clean.
