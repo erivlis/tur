@@ -89,7 +89,7 @@ actions across three distinct executables (EP-0004 / EP-0116):
 | Executable    | Purpose                       | Target Audience         | Key Commands                                                                                                                                                                                                       |
 |:--------------|:------------------------------|:------------------------|:-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | **`tur`**     | Agent Runtime & MCP Gateway   | AI Agent / Host Process | `wake`, `task (list/show/claim/check/handover/complete)`, `board (write/read/list/clear)`, `message (send/read/ack)`, `agent (list)`, `note (write/read)`, `learn`, `diff`, `recall`, `status`, `metrics`, `sleep` |
-| **`tur-adm`** | Sovereign Human Governance    | Human Architect         | `persona (init/list/view/get/set/export/import)`, `memory (list/view/approve/forget)`, `session (start/end/list/note/prune)`, `message (inspect)`, `model`, `clean`                                               |
+| **`tur-adm`** | Sovereign Human Governance    | Human Architect         | `persona (init/list/view/get/set/export/import)`, `memory (list/view/approve/forget)`, `session (start/end/list/note/prune)`, `message (inspect)`, `signal (subscribe/unsubscribe)`, `model`, `clean`                                               |
 | **`tur-mcp`** | Model Context Protocol Server | External Harnesses      | MCP Standard JSON-RPC Endpoint                                                                                                                                                                                     |
 
 ---
@@ -448,7 +448,44 @@ tur-adm message inspect
 tur-adm message inspect <session-id> --json
 ```
 
-### 21. Task Coordination & Context Preservation (`task`)
+### 21. Reactive Signal Delivery & Harness Notification (`tur-adm signal`, EP-0123)
+
+**Reactive Notification:** Bridges passive SQLite signal queues with active harness cognition via a two-tier architecture
+defined in [EP-0123](docs/proposals/EP-0123-reactive-signal-delivery.md). Manifestation A sends a signal; Manifestation B is
+alerted without human intervention or polling loops.
+
+**Tier 1 — Resource Subscription (baseline, zero-token):**
+When any signal is inserted, the background watcher emits `notifications/resources/updated` on
+`tur://session/{session_id}/signals`. Harnesses subscribe to this URI and react on their next turn. Zero inference cost
+per arrival — maximal signal density.
+
+**Tier 2 — Conditional MCP Sampling (escalation, urgent/delegate only):**
+For `urgent` or `delegate` signal types, the watcher may dispatch `sampling/createMessage` to interrupt the harness,
+capped at 400 tokens and 2 dispatches/minute per session, with an anti-cascade depth guard (`X-Tur-Sampling-Depth`)
+that prevents infinite ping-pong loops.
+
+**Explicit subscription (required for delivery):**
+```shell
+# Subscribe this agent to reactive signal delivery (tur-adm)
+tur-adm signal subscribe <agent-id>
+
+# Unsubscribe to stop push notifications
+tur-adm signal unsubscribe <agent-id>
+```
+
+The subscription is explicit — calling `tur message send`/`read`/`ack` also registers the calling MCP session as a
+subscriber when a live `ctx` is available, but `tur-adm signal subscribe` lets any harness opt in without first
+invoking a signal tool.
+
+**Known limitations (see REV-0010):**
+* Rate limiting and anti-cascade guards are **per-process**, not global across Distributed Manifestations.
+* The `tur://session/{session_id}/signals` MCP resource is session-scoped (all signals); the harness filters by
+  recipient locally.
+* Anti-cascade blocks legitimate delegation chains (A→B urgent prevents B→C urgent in the same sampled turn).
+
+---
+
+### 22. Task Coordination & Context Preservation (`task`)
 
 **Operational Lifecycles:** Lossless tactical task management across agent manifestations, preventing
 the "amnesia of specifics". Manages structured task coordinates (`task:<task_id>`), progress checklists, and handovers
@@ -485,7 +522,7 @@ tur task handover --note "Completed items 1 and 2, pausing for review"
 tur task complete
 ```
 
-### 22. Shared Session Board (`tur board`)
+### 23. Shared Session Board (`tur board`)
 
 **Blackboard Coordination:** Shared key-value coordinate storage for swarm agents to publish and query
 state parameters within the active session.
@@ -505,7 +542,7 @@ tur board clear current_epoch
 tur board clear --all
 ```
 
-### 23. Swarm Manifestations (`tur agent`)
+### 24. Swarm Manifestations (`tur agent`)
 
 **Manifestation Discovery:** Inspect registered manifestations sharing the active session.
 
@@ -517,7 +554,7 @@ tur agent list
 tur agent list --json
 ```
 
-### 24. Storage Migrations & Backups (`migrate`, `rollback`, `backups`)
+### 25. Storage Migrations & Backups (`migrate`, `rollback`, `backups`)
 
 Administrative commands for evolving on-disk Tur storage schemas via the 5-stage atomic migration lifecycle (pre-flight audit, read-only tarball snapshot, out-of-place `.staging-<uuid>` transformation, semantic + Merkle verification, and atomic swap):
 

@@ -227,8 +227,10 @@ The maturation of the 100-series proposals produces eight emergent architectural
       interface (MCP Sampling vs. CLI `HarnessDelegationError` prompt) for all cognitive commands.
     * **Inter-Agent Signal Protocol (EP-0118) [Status: Implemented]:** SQLite-backed typed signal queues and shared
       whiteboard for concurrency synchronization.
-    * **Reactive Signal Delivery (EP-0123) [Status: Draft]:** Active notification push mechanisms for inter-agent
-      signals across MCP-connected swarms.
+    * **Reactive Signal Delivery (EP-0123) [Status: Implemented]:** Active notification push mechanisms for inter-agent
+      signals across MCP-connected swarms via `tur://session/{session_id}/signals` MCP resource subscriptions (Tier 1)
+      and conditional `sampling/createMessage` escalation (Tier 2), with explicit `tur-adm signal subscribe/unsubscribe`
+      management.
     * **Algebraic Meditation Consensus (EP-0122) [Status: Implemented]:** Deterministic multi-manifestation L2 consensus
       via $\mathbb{N}[X]$ provenance semirings, CRDT join semilattices (`semilattice_join`), Doyle JTMS contradiction
       containment, zero-decay apophatic boundary preservation, Meditation Sync in `tired_logic`, and

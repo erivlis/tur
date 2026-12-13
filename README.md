@@ -222,6 +222,7 @@ tur sleep -n "Completed feature and verified test suite."
 | **`task`** | `tur task claim <id> --title <t>` | Tactical milestone and handover preservation ([EP-0147](docs/proposals/index.md#L74)) |
 | **`board`** | `tur board write <key> <val>` | Shared multi-agent parameter blackboard (Blackboard Architecture) |
 | **`message`** | `tur message send <to> <content>` | Causal inter-agent messaging with Lamport vector clocks ([EP-0141](docs/proposals/index.md#L68)) |
+| **`signal`** | `tur-adm signal subscribe <agent>` | Reactive signal delivery subscriptions (Tier 1 resource notifications + Tier 2 sampling escalation) ([EP-0123](docs/proposals/index.md#L62)) |
 | **`note`** | `tur note write <text>` | Ephemeral in-flight session scratchpad |
 | **`memory`** | `tur memory recall <query>` | Deep associative recall, Louvain graph clustering, and Merkle verification |
 | **`agent`** | `tur agent list` | Multi-agent swarm discovery, heartbeats, and manifestation resolution |
