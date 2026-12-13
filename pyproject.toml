@@ -53,7 +53,8 @@ gemini = [
     "google-genai",
 ]
 mcp = [
-    "mcp>=1.27,<2",
+    "mcp>=2.0.0,<3.0.0",
+    "mcp-types>=0.1.0",
 ]
 
 [dependency-groups]

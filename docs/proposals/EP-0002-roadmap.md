@@ -276,8 +276,8 @@ The maturation of the 100-series proposals produces eight emergent architectural
     * **The Tri-Partite CLI Security Boundary (EP-0116) [Status: Implemented]:** Splitting entrypoints into
       low-privilege `tur` (agent runtime), `tur-adm` (human TUI), and `tur-mcp` (harness host) to prevent dependency
       leak.
-    * **MCP Python SDK v2 Migration & Protocol Alignment (EP-0127) [Status: Draft]:** Migrating Tur's MCP server and
-      harness integration layer to the official MCP Python SDK v2 (`MCPServer`), aligning with the 2026 protocol
+    * **MCP Python SDK v2 Migration & Protocol Alignment (EP-0127) [Status: Implemented]:** Migrating Tur's MCP server
+      and harness integration layer to the official MCP Python SDK v2 (`MCPServer`), aligning with the 2026 protocol
       specifications.
     * **OS-Native Directory Resolution and Runtime Storage Standards (EP-0128) [Status: Implemented]:** Adopting
       `platformdirs` to standardize cross-platform OS directory resolution for runtime IPC sockets, caches, and global

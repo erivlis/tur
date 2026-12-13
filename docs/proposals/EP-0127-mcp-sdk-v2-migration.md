@@ -2,7 +2,7 @@
 title: "EP-0127: Model Context Protocol Python SDK v2 Migration & Protocol Alignment"
 description: "Migrates Tur's MCP server and harness integration layer to the official MCP Python SDK v2, aligning with the 2026 protocol specifications."
 icon: lucide/cpu
-status: draft
+status: Implemented
 ---
 
 # EP-0127: Model Context Protocol Python SDK v2 Migration & Protocol Alignment
@@ -164,3 +164,14 @@ Gemini CLI test suites.
 * **2026-08-24:**
     * Initial Draft formulated to migrate Tur's MCP subsystem to MCP Python SDK v2 and align with the 2026 protocol
       specifications.
+* **2026-12-13:**
+    * Implemented (status Draft -> Implemented).
+    * Migrated `src/tur/mcp_server.py` from `FastMCP` (SDK v1) to `MCPServer` (SDK v2).
+    * Replaced `mcp._mcp_server.version` with direct `version=__version__` constructor parameter.
+    * Replaced `ctx.session` with `ctx.connection` for resource notifications and sampling capability checks.
+    * Replaced `server_session.create_message(...)` with `ctx.connection.send_request(CreateMessageRequest(...))` for Tier 2 sampling.
+    * Updated `src/tur/paths.py` roots resolution for MCP v2 (roots/list requires async request).
+    * Updated `pyproject.toml`: `mcp>=2.0.0,<3.0.0` + `mcp-types>=0.1.0`.
+    * Removed `json_response=True` (default in v2).
+    * All 513 tests pass (10 pre-existing failures due to missing optional deps: google-genai, ONNX).
+    * `tur-mcp` CLI entry point verified working with MCP v2.

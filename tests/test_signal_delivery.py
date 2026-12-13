@@ -196,7 +196,7 @@ def test_client_supports_sampling_false_when_no_client_params():
 async def test_dispatch_tier2_sampling_calls_create_message():
     _reset_signal_state()
     server_session = _make_server_session(sampling=MagicMock())
-    server_session.create_message = AsyncMock(return_value=MagicMock())
+    server_session.send_request = AsyncMock(return_value=MagicMock())
 
     urgent = [
         {
@@ -213,17 +213,19 @@ async def test_dispatch_tier2_sampling_calls_create_message():
         'sess_t2', 'agent_B', urgent, server_session
     )
 
-    server_session.create_message.assert_called_once()
-    kwargs = server_session.create_message.call_args.kwargs
-    assert kwargs['max_tokens'] == 400
-    assert kwargs['metadata'] == {'X-Tur-Sampling-Depth': '1'}
+    server_session.send_request.assert_called_once()
+    call_args = server_session.send_request.call_args
+    req = call_args.args[0]
+    assert req.method == 'sampling/createMessage'
+    assert req.params.max_tokens == 400
+    assert req.params.metadata == {'X-Tur-Sampling-Depth': '1'}
 
 
 @pytest.mark.asyncio
 async def test_dispatch_tier2_blocked_by_depth_anti_cascade():
     _reset_signal_state()
     server_session = _make_server_session(sampling=MagicMock())
-    server_session.create_message = MagicMock()
+    server_session.send_request = MagicMock()
 
     # Simulate already inside a sampled turn
     mcp_server.signal_delivery_state.set_sampling_depth('sess_t2', 'agent_B', 1)
@@ -235,14 +237,14 @@ async def test_dispatch_tier2_blocked_by_depth_anti_cascade():
     await mcp_server._dispatch_tier2_sampling(
         'sess_t2', 'agent_B', urgent, server_session
     )
-    server_session.create_message.assert_not_called()
+    server_session.send_request.assert_not_called()
 
 
 @pytest.mark.asyncio
 async def test_dispatch_tier2_blocked_without_sampling_capability():
     _reset_signal_state()
     server_session = _make_server_session(sampling=None)
-    server_session.create_message = MagicMock()
+    server_session.send_request = MagicMock()
 
     urgent = [
         {'id': 'sig_1', 'sequence': 1, 'type': 'urgent', 'sender': 'agent_A',
@@ -251,7 +253,7 @@ async def test_dispatch_tier2_blocked_without_sampling_capability():
     await mcp_server._dispatch_tier2_sampling(
         'sess_t2', 'agent_B', urgent, server_session
     )
-    server_session.create_message.assert_not_called()
+    server_session.send_request.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
@@ -371,7 +373,7 @@ async def test_watcher_triggers_tier2_for_urgent(monkeypatch):
     session_id = 'sess_watch_t2'
 
     fake_session = _make_server_session(sampling=MagicMock())
-    fake_session.create_message = MagicMock(return_value=MagicMock())
+    fake_session.send_request = AsyncMock(return_value=MagicMock())
     fake_session.send_resource_updated = MagicMock()
     mcp_server.signal_delivery_state.register_subscriber(session_id, 'agent_B', fake_session)
 
@@ -393,10 +395,12 @@ async def test_watcher_triggers_tier2_for_urgent(monkeypatch):
 
     await mcp_server._watch_once()
 
-    fake_session.create_message.assert_called_once()
-    kwargs = fake_session.create_message.call_args.kwargs
-    assert kwargs['max_tokens'] == 400
-    assert kwargs['metadata'] == {'X-Tur-Sampling-Depth': '1'}
+    fake_session.send_request.assert_called_once()
+    call_args = fake_session.send_request.call_args
+    req = call_args.args[0]
+    assert req.method == 'sampling/createMessage'
+    assert req.params.max_tokens == 400
+    assert req.params.metadata == {'X-Tur-Sampling-Depth': '1'}
 
 
 # ---------------------------------------------------------------------------
@@ -420,7 +424,7 @@ async def test_watcher_integration_real_db(signal_workspace):
     # Register a fake subscriber for agent_B
     fake_session = MagicMock()
     fake_session.send_resource_updated = MagicMock()
-    fake_session.create_message = AsyncMock(return_value=MagicMock())
+    fake_session.send_request = AsyncMock(return_value=MagicMock())
     mcp_server.signal_delivery_state.register_subscriber(session_id, 'agent_B', fake_session)
 
     # Monkeypatch get_signals_since to use the real DB (not mocked)
@@ -434,9 +438,11 @@ async def test_watcher_integration_real_db(signal_workspace):
     assert fake_session.send_resource_updated.call_args[0][0] == f'tur://session/{session_id}/signals'
 
     # Tier 2: urgent signal should trigger sampling
-    fake_session.create_message.assert_called_once()
-    kwargs = fake_session.create_message.call_args.kwargs
-    assert kwargs['max_tokens'] == 400
+    fake_session.send_request.assert_called_once()
+    call_args = fake_session.send_request.call_args
+    req = call_args.args[0]
+    assert req.method == 'sampling/createMessage'
+    assert req.params.max_tokens == 400
 
     # Verify cursor advanced
     cursor = mcp_server.signal_delivery_state.get_cursor(session_id, 'agent_B')
@@ -482,7 +488,7 @@ async def test_anti_cascade_depth_concurrency():
         return MagicMock()
 
     server_session = _make_server_session(sampling=MagicMock())
-    server_session.create_message = AsyncMock(side_effect=suspend_side_effect)
+    server_session.send_request = AsyncMock(side_effect=suspend_side_effect)
 
     dispatch_count = 0
     lock = asyncio.Lock()
@@ -507,12 +513,12 @@ async def test_anti_cascade_depth_concurrency():
     tasks = [asyncio.create_task(try_dispatch()) for _ in range(5)]
     await asyncio.sleep(0.05)  # let coroutines start and hit the suspending mock
 
-    # Only 1 dispatch should have reached create_message (the others blocked by depth guard)
-    assert server_session.create_message.call_count == 1
+    # Only 1 dispatch should have reached send_request (the others blocked by depth guard)
+    assert server_session.send_request.call_count == 1
 
     # Release the suspended call and let everything complete
     release.set()
     await asyncio.gather(*tasks)
 
     assert dispatch_count == 5  # All 5 coroutines completed
-    server_session.create_message.assert_called_once()
+    server_session.send_request.assert_called_once()

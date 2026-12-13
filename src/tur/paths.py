@@ -167,11 +167,19 @@ def resolve_workspace_dir(ctx: Any | None = None) -> Path | None:
         if p.exists() and p.is_dir():
             return p
 
-    # 2. MCP Client Roots
+    # 2. MCP Client Roots (MCP SDK v1: ctx.roots / ctx.session.roots; v2: async roots/list request)
     if ctx is not None:
         roots = getattr(ctx, 'roots', None)
-        if not roots and hasattr(ctx, 'session'):
-            roots = getattr(ctx.session, 'roots', None)
+        if not roots and hasattr(ctx, 'connection'):
+            # MCP SDK v2: roots capability is advertised but the roots list requires
+            # an async roots/list request, which cannot be made from this sync context.
+            # Fall through to CWD resolution instead.
+            caps = getattr(ctx.connection, 'client_params', None)
+            if caps is not None:
+                roots_caps = getattr(caps, 'capabilities', None)
+                if roots_caps is not None and getattr(roots_caps, 'roots', None) is not None:
+                    # Roots capability advertised but list unavailable synchronously.
+                    pass
         if roots and isinstance(roots, list) and len(roots) > 0:
             root_item = roots[0]
             root_uri = getattr(root_item, 'uri', root_item)

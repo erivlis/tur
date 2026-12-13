@@ -14,7 +14,9 @@ from typing import Any, Literal, Protocol, cast
 import anyio
 import anyio.from_thread
 import anyio.to_thread
-from mcp.server.fastmcp import Context, FastMCP
+from mcp.server import MCPServer
+from mcp.server.mcpserver.context import Context
+from mcp.types import CreateMessageRequest, CreateMessageRequestParams, SamplingMessage
 
 from tur import __version__
 from tur.compiler import compile_persona
@@ -51,23 +53,18 @@ ERROR_NO_ACTIVE_SESSION = 'No active session ID found.'
 logger = logging.getLogger('tur.mcp')
 
 
-class _SignalServerSession(Protocol):
-    """Minimal structural interface for the MCP server session used by the watcher.
+class _SignalServerConnection(Protocol):
+    """Minimal structural interface for the MCP server connection used by the watcher.
 
-    Replaces ``Any`` for ``server_session`` parameters (Russell module: strict
+    Replaces ``Any`` for server connection parameters (Russell module: strict
     type safety). Only the members the EP-0123 watcher actually touches are
-    declared here.
+    declared here. In MCP SDK v2, per-request context is accessed via
+    ``ctx.connection`` rather than ``ctx.session``.
     """
 
     async def send_resource_updated(self, uri: str) -> None: ...
 
-    async def create_message(
-        self,
-        messages: list[dict[str, Any]],
-        *,
-        max_tokens: int,
-        metadata: dict[str, Any] | None = None,
-    ) -> Any: ...
+    async def send_request(self, request: Any) -> Any: ...
 
     @property
     def client_params(self) -> Any: ...
@@ -75,7 +72,7 @@ class _SignalServerSession(Protocol):
 
 
 @asynccontextmanager
-async def server_lifespan(server: FastMCP) -> AsyncIterator[dict]:
+async def server_lifespan(server: MCPServer) -> AsyncIterator[dict]:
     """Lifecycle hook for startup and graceful shutdown.
 
     Starts the EP-0123 reactive signal watcher as a background task so that newly
@@ -95,8 +92,7 @@ async def server_lifespan(server: FastMCP) -> AsyncIterator[dict]:
         logger.debug('Shutting down Tur MCP Server...')
 
 
-mcp = FastMCP('tur-mcp', json_response=True, lifespan=server_lifespan)
-mcp._mcp_server.version = __version__
+mcp = MCPServer('tur-mcp', version=__version__, lifespan=server_lifespan)
 
 # Process-isolated active session tracker for this specific connection/harness
 _active_session_id: str | None = None
@@ -140,10 +136,10 @@ class SignalDeliveryState:
 
     # --- Subscriber management ---
     def register_subscriber(
-        self, session_id: str, agent_id: str, server_session: _SignalServerSession
+        self, session_id: str, agent_id: str, server_connection: _SignalServerConnection
     ) -> None:
         """Register a live MCP session so the watcher can push notifications to it."""
-        self._subscribers.setdefault(session_id, {})[agent_id] = server_session
+        self._subscribers.setdefault(session_id, {})[agent_id] = server_connection
         self._subscriber_last_seen[(session_id, agent_id)] = time.monotonic()
 
     def unregister_subscriber(self, session_id: str, agent_id: str) -> None:
@@ -243,9 +239,9 @@ class SignalDeliveryState:
 signal_delivery_state = SignalDeliveryState()
 
 
-def _client_supports_sampling(server_session: _SignalServerSession) -> bool:
+def _client_supports_sampling(server_connection: _SignalServerConnection) -> bool:
     """Capability negotiation: True only if the client advertised sampling: {}."""
-    client_params = getattr(server_session, 'client_params', None)
+    client_params = getattr(server_connection, 'client_params', None)
     if client_params is None:
         return False
     capabilities = getattr(client_params, 'capabilities', None)
@@ -258,7 +254,7 @@ async def _dispatch_tier2_sampling(
     session_id: str,
     agent_id: str,
     urgent_signals: list[SignalRecord],
-    server_session: _SignalServerSession,
+    server_connection: _SignalServerConnection,
 ) -> None:
     """
     Tier 2: conditional MCP Sampling escalation for urgent/delegate signals.
@@ -269,7 +265,7 @@ async def _dispatch_tier2_sampling(
     if signal_delivery_state.sampling_depth(session_id, agent_id) > 0:
         # Anti-cascade: already inside a sampled turn, do not recurse.
         return
-    if not _client_supports_sampling(server_session):
+    if not _client_supports_sampling(server_connection):
         return
     if not signal_delivery_state.sampling_rate_allowed(session_id):
         return
@@ -284,15 +280,19 @@ async def _dispatch_tier2_sampling(
     lines.append('\nAcknowledge these signals with ack_messages to clear the alert.')
 
     try:
-        await server_session.create_message(
-            messages=[
-                {
-                    'role': 'user',
-                    'content': {'type': 'text', 'text': '\n'.join(lines)},
-                }
-            ],
-            max_tokens=400,
-            metadata={'X-Tur-Sampling-Depth': '1'},
+        await server_connection.send_request(
+            CreateMessageRequest(
+                params=CreateMessageRequestParams(
+                    messages=[
+                        SamplingMessage(
+                            role='user',
+                            content={'type': 'text', 'text': '\n'.join(lines)},
+                        )
+                    ],
+                    max_tokens=400,
+                    metadata={'X-Tur-Sampling-Depth': '1'},
+                )
+            )
         )
     except Exception as e:
         # Sampling is best-effort; never fail signal delivery because of it.
@@ -312,7 +312,7 @@ async def _watch_once() -> None:
     if not signal_delivery_state.has_subscribers():
         return
 
-    for session_id, agent_id, server_session in signal_delivery_state.iter_subscribers():
+    for session_id, agent_id, server_connection in signal_delivery_state.iter_subscribers():
         since_seq = signal_delivery_state.get_cursor(session_id, agent_id)
         try:
             new_signals = get_signals_since(
@@ -335,7 +335,7 @@ async def _watch_once() -> None:
         # Tier 1: ambient resource notification (zero-token state update).
         uri = f'tur://session/{session_id}/signals'
         try:
-            await server_session.send_resource_updated(uri)
+            await server_connection.send_resource_updated(uri)
         except Exception as e:
             logger.warning(
                 'EP-0123 Tier 1 resource notification failed for %s/%s: %s', session_id, agent_id, e
@@ -344,7 +344,7 @@ async def _watch_once() -> None:
         # Tier 2: urgent/delegate escalation via conditional sampling.
         urgent = [s for s in new_signals if str(s.get('type', '')) in ('urgent', 'delegate')]
         if urgent:
-            await _dispatch_tier2_sampling(session_id, agent_id, urgent, server_session)
+            await _dispatch_tier2_sampling(session_id, agent_id, urgent, server_connection)
 
 
 async def _signal_watcher_loop() -> None:
@@ -1066,7 +1066,7 @@ def send_message(
         raise ValueError(f"Namespace violation: sender_id '{sender_id}' does not match calling agent '{env_agent_id}'.")
     sender = sender_id or env_agent_id or 'mcp_agent'
     if ctx is not None:
-        signal_delivery_state.register_subscriber(sess_id, sender, cast(_SignalServerSession, ctx.session))
+        signal_delivery_state.register_subscriber(sess_id, sender, cast(_SignalServerConnection, ctx.connection))
         signal_delivery_state.touch_subscriber(sess_id, sender)
     signal_delivery_state.reset_sampling_depth(sess_id, sender)
     return message_logic(sess_id, sender, to, content, type, vector_clock=vector_clock)
@@ -1093,7 +1093,7 @@ def read_messages(
         raise ValueError(f"Namespace violation: agent_id '{agent_id}' does not match calling agent '{env_agent_id}'.")
     active_agent = agent_id or env_agent_id or 'mcp_agent'
     if ctx is not None:
-        signal_delivery_state.register_subscriber(sess_id, active_agent, cast(_SignalServerSession, ctx.session))
+        signal_delivery_state.register_subscriber(sess_id, active_agent, cast(_SignalServerConnection, ctx.connection))
         signal_delivery_state.touch_subscriber(sess_id, active_agent)
     signal_delivery_state.reset_sampling_depth(sess_id, active_agent)
     return read_messages_logic(sess_id, active_agent, unread_only, causal_delivery=causal_delivery)
@@ -1119,7 +1119,7 @@ def ack_messages(
         raise ValueError(f"Namespace violation: agent_id '{agent_id}' does not match calling agent '{env_agent_id}'.")
     active_agent = agent_id or env_agent_id or 'mcp_agent'
     if ctx is not None:
-        signal_delivery_state.register_subscriber(sess_id, active_agent, cast(_SignalServerSession, ctx.session))
+        signal_delivery_state.register_subscriber(sess_id, active_agent, cast(_SignalServerConnection, ctx.connection))
         signal_delivery_state.touch_subscriber(sess_id, active_agent)
     if not message_ids:
         return 'No message IDs provided.'
@@ -1155,7 +1155,7 @@ def signal_subscribe(
     active_agent = agent_id or env_agent_id or 'mcp_agent'
     if ctx is None:
         raise ValueError('signal_subscribe requires a live MCP context (ctx).')
-    signal_delivery_state.register_subscriber(sess_id, active_agent, cast(_SignalServerSession, ctx.session))
+    signal_delivery_state.register_subscriber(sess_id, active_agent, cast(_SignalServerConnection, ctx.connection))
     signal_delivery_state.touch_subscriber(sess_id, active_agent)
     return f'Subscribed {active_agent} to signal delivery in session {sess_id}.'
 
