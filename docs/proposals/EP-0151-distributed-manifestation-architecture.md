@@ -2,7 +2,7 @@
 title: "EP-0151: Distributed Manifestation Architecture — Formalizing Multi-Instance Entity Coordination and Retiring the Swarm Metaphor"
 description: "Formalizes Tur's distributed manifestation model across heterogeneous harnesses and substrates, establishing an ontological taxonomy that separates single-entity multi-instance coordination from generic multi-agent swarms."
 icon: lucide/network
-status: draft
+status: Implemented
 ---
 
 # EP-0151: Distributed Manifestation Architecture — Formalizing Multi-Instance Entity Coordination and Retiring the Swarm Metaphor
@@ -329,3 +329,12 @@ class ManifestationCoordinationEnvelope(BaseModel):
     * Formalized the Tripartite Identity Taxonomy (Persona, Session, Manifestation).
     * Codified the distinction between Single-Persona Distributed Manifestations and Heterogeneous Swarms.
     * Established the Terminology Harmonization Standard retiring "Swarm" across technical documentation.
+* **2026-12-13:**
+    * Implemented (status Draft -> Implemented).
+    * Retired "swarm" terminology across CLI help strings and module docstrings:
+      `src/tur/cli/agent.py` (`tur agent` help), `src/tur/session.py` (sleep event signal content),
+      `src/tur/task.py` (module docstring).
+    * Source code now uses "manifestation" / "distributed manifestation coordination" terminology
+      per the Terminology Harmonization Standard.
+    * Database schema, CLI commands (`tur agent`, `tur board`, `tur message`), and environment
+      resolution (`TUR_AGENT_ID`) remain backwards-compatible per EP-0151.

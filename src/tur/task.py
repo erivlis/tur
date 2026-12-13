@@ -1,5 +1,5 @@
 """
-src/tur/task.py - Task Coordination, Preservation Protocol, and Swarm Management.
+src/tur/task.py - Task Coordination, Preservation Protocol, and Distributed Manifestation Coordination.
 
 Provides structured task handover, in-flight milestone synchronization,
 namespaced board storage (task:<task_id>), dependency resolution (depends_on),

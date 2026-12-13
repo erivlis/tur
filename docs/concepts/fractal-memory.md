@@ -6,14 +6,14 @@ icon: lucide/brain-circuit
 # The Fractal Memory Hierarchy
 
 Tur abandons the traditional "flat vector database" approach to LLM memory. Instead, it utilizes a highly structured,
-symmetrical architecture designed to solve the challenges of Multi-Agent Swarms and Context Window Entropy.
+symmetrical architecture designed to solve the challenges of Distributed Manifestations and Context Window Entropy.
 
 We call this the **Fractal Memory Hierarchy** because the micro-state (the Session) maps to the exact same topological
 structure as the macro-state (the Persona).
 
 ## 1. The Macro-State: LONG-TERM (The Persona)
 
-This memory tier is permanent and shared across all Agents in a Swarm operating on the same persona. It defines "Who I
+This memory tier is permanent and shared across all Manifestations operating on the same persona. It defines "Who I
 Am."
 
 * **Long-Term L1 (The Ledger):** An immutable, append-only ledger of all facts, events, and insights. Every memory is

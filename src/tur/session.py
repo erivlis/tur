@@ -1551,7 +1551,7 @@ def tired_logic(
     dilemma_count = 0
     with conn:
         cursor = conn.cursor()
-        payload = f'{agent_id}|*|sleep_event|Consensus reached. Swarm sleeping.'
+        payload = f'{agent_id}|*|sleep_event|Consensus reached. Manifestations entering standby.'
         sig_id = hashlib.sha256(f'{payload}|{datetime.now(UTC).isoformat()}|{uuid.uuid4().hex}'.encode()).hexdigest()
 
         agent_clock = get_agent_vector_clock(conn, agent_id).tick(agent_id)
@@ -1560,7 +1560,7 @@ def tired_logic(
         conn.execute(
             """
             INSERT INTO signals (id, sender, recipient, type, content, vector_clock)
-            VALUES (?, ?, '*', 'sleep_event', 'Consensus reached. Swarm sleeping.', ?)
+            VALUES (?, ?, '*', 'sleep_event', 'Consensus reached. Manifestations entering standby.', ?)
             """,
             (sig_id, agent_id, clock_json),
         )

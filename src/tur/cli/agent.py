@@ -1036,7 +1036,7 @@ def message_ack_cmd(
 
 
 agent_app_sub = typer.Typer(
-    help='Manifestation and swarm management.',
+    help='Manifestation and distributed manifestation coordination.',
     no_args_is_help=True,
 )
 

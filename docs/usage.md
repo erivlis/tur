@@ -524,7 +524,7 @@ tur task complete
 
 ### 23. Shared Session Board (`tur board`)
 
-**Blackboard Coordination:** Shared key-value coordinate storage for swarm agents to publish and query
+**Blackboard Coordination:** Shared key-value coordinate storage for distributed manifestations to publish and query
 state parameters within the active session.
 
 ```shell
@@ -542,7 +542,7 @@ tur board clear current_epoch
 tur board clear --all
 ```
 
-### 24. Swarm Manifestations (`tur agent`)
+### 24. Distributed Manifestations (`tur agent`)
 
 **Manifestation Discovery:** Inspect registered manifestations sharing the active session.
 

@@ -219,7 +219,7 @@ The maturation of the 100-series proposals produces eight emergent architectural
     * **Storage Evolution and Migration Protocol (EP-0125) [Status: Implemented]:** Standardizing the 5-stage non-destructive
       migration lifecycle, storage schema versioning, atomic staging transformations, and automated rollback under
       `tur-adm`.
-* **Track: LLM Agnosticism & Swarms**
+* **Track: LLM Agnosticism & Distributed Manifestations**
     * **LLM Agnosticism via MCP Sampling (EP-0101) [Status: Implemented]:** Delegating cognitive tasks to connected Host
       Applications via MCP Sampling to remove direct provider dependencies. Unified across `sleep` and `introspect` via
       EP-0121.
@@ -257,9 +257,10 @@ The maturation of the 100-series proposals produces eight emergent architectural
     * **Adversarial Chaos Engineering, Swarm Stress Fuzzing, and Epistemic Robustness Verification (EP-0150) [Status: Draft]:**
       Establishing multi-agent race-condition fuzzing, concurrent lock contention testing, and epistemic decay verification
       under chaos harness conditions.
-    * **Distributed Manifestation Architecture — Formalizing Multi-Instance Entity Coordination and Retiring the Swarm Metaphor (EP-0151) [Status: Draft]:**
+    * **Distributed Manifestation Architecture — Formalizing Multi-Instance Entity Coordination and Retiring the Swarm Metaphor (EP-0151) [Status: Implemented]:**
       Decoupling single-entity multi-instance coordination from heterogeneous swarms, codifying the tripartite identity
       hierarchy (Persona -> Session -> Manifestation), and harmonizing grounded distributed systems terminology.
+      Retired "swarm" terminology across CLI help strings and module docstrings.
 
 ### Phase 3: The Agent Ecosystem (v0.6.x -> v1.0.0) [Status: Active]
 
