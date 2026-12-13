@@ -2,7 +2,7 @@
 
 > [!NOTE]
 > **Public Alpha**: Tur is currently in active Phase 1/2 development.
-> See the [Project Roadmap (EP-0002)](docs/proposals/EP-0002-roadmap.md) for current features and upcoming milestones.
+> See the [Project Roadmap](docs/proposals/EP-0002-roadmap.md) for current features and upcoming milestones.
 
 <img width="40%" src="https://erivlis.github.io/tur/assets/images/logo-light.png#only-light" alt="Tur Logo" style="float:right; width:40%; max-width:40%; height:auto; margin:1rem 1rem 1rem 1rem; vertical-align: center">
 
@@ -219,11 +219,11 @@ tur sleep -n "Completed feature and verified test suite."
 
 | Subsystem | Command Example | Description |
 |:---|:---|:---|
-| **`task`** | `tur task claim <id> --title <t>` | Tactical milestone and handover preservation ([EP-0147](docs/proposals/index.md#L74)) |
+| **`task`** | `tur task claim <id> --title <t>` | Tactical milestone and handover preservation |
 | **`board`** | `tur board write <key> <val>` | Shared multi-agent parameter blackboard (Blackboard Architecture) |
-| **`message`** | `tur message send <to> <content>` | Causal inter-agent messaging with Lamport vector clocks ([EP-0141](docs/proposals/index.md#L68)) |
-| **`signal`** | `tur-adm signal subscribe <agent>` | Reactive signal delivery subscriptions (Tier 1 resource notifications + Tier 2 sampling escalation) ([EP-0123](docs/proposals/index.md#L62)) |
-| **`evolve`** | `tur evolve <id> --type principle` | Dynamic epistemic elevation: stage memories as Constitutional Principles for sovereign ratification ([EP-0138](docs/proposals/index.md#L67)) |
+| **`message`** | `tur message send <to> <content>` | Causal inter-agent messaging with Lamport vector clocks |
+| **`signal`** | `tur-adm signal subscribe <agent>` | Reactive signal delivery subscriptions (Tier 1 resource notifications + Tier 2 sampling escalation) |
+| **`evolve`** | `tur evolve <id> --type principle` | Dynamic epistemic elevation: stage memories as Constitutional Principles for sovereign ratification |
 | **`note`** | `tur note write <text>` | Ephemeral in-flight session scratchpad |
 | **`memory`** | `tur memory recall <query>` | Deep associative recall, Louvain graph clustering, and Merkle verification |
 | **`agent`** | `tur agent list` | Multi-agent swarm discovery, heartbeats, and manifestation resolution |

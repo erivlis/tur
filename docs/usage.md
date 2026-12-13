@@ -84,7 +84,7 @@ You can always query the current workspace persona via `tur-adm persona get` or 
 ## Core Commands & Split Architecture
 
 Tur enforces strict physical security boundaries by separating agent runtime operations from human administrative
-actions across three distinct executables (EP-0004 / EP-0116):
+actions across three distinct executables:
 
 | Executable    | Purpose                       | Target Audience         | Key Commands                                                                                                                                                                                                       |
 |:--------------|:------------------------------|:------------------------|:-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
@@ -222,7 +222,7 @@ tur-adm memory list --include-archived
 
 Calculates the "Constraint Dimensionality" ($C_p$), static token weight, and **Spectral Graph Metrics** (algebraic
 connectivity $\lambda_2$, Louvain modularity $Q$, community clusters) of a persona. Also computes **Simplicial
-Homology Betti numbers** (EP-0139): β₀ (connected components / knowledge silos), β₁ (circular reasoning loops), and
+Homology Betti numbers**: β₀ (connected components / knowledge silos), β₁ (circular reasoning loops), and
 β₂ (epistemic voids / hollow related-fact clusters).
 
 ```shell
@@ -254,7 +254,7 @@ tur-adm memory forget <memory-hash> ariel
 
 ### 10. Redact Sensitive Data (`redact`)
 
-**Merkle Tombstone (EP-0143):** Purges accidental credentials (e.g., API keys, auth tokens) from an existing memory
+**Merkle Tombstone:** Purges accidental credentials (e.g., API keys, auth tokens) from an existing memory
 while preserving its SHA-256 identifier, filename, and inbound relational links in the L2 Cognitive Map.
 
 ```shell
@@ -281,7 +281,7 @@ tur status
 
 ### 12. Inspect Memory Deltas (`diff`)
 
-**Epistemic Observability (EP-0133):** Inspect memory mutations, additions, supersessions, refutations, and staleness
+**Epistemic Observability:** Inspect memory mutations, additions, supersessions, refutations, and staleness
 decays across session boundaries.
 
 ```shell
@@ -319,7 +319,7 @@ tur note read --include-previous --limit 20
 
 ### 14. Graph-Theoretic Semantic Search (`recall`)
 
-Perform graph-theoretic associative retrieval across the persona's L2 Cognitive Map and L1 memory bank (EP-0136).
+Perform graph-theoretic associative retrieval across the persona's L2 Cognitive Map and L1 memory bank.
 Supports cognitive effort modulation (`--effort 0..10`, `--deep`) and conditional Mermaid flowchart generation
 (`--mermaid`).
 
@@ -457,11 +457,10 @@ tur-adm message inspect
 tur-adm message inspect <session-id> --json
 ```
 
-### 21. Reactive Signal Delivery & Harness Notification (`tur-adm signal`, EP-0123)
+### 21. Reactive Signal Delivery & Harness Notification (`tur-adm signal`)
 
-**Reactive Notification:** Bridges passive SQLite signal queues with active harness cognition via a two-tier architecture
-defined in [EP-0123](docs/proposals/EP-0123-reactive-signal-delivery.md). Manifestation A sends a signal; Manifestation B is
-alerted without human intervention or polling loops.
+**Reactive Notification:** Bridges passive SQLite signal queues with active harness cognition via a two-tier architecture.
+Manifestation A sends a signal; Manifestation B is alerted without human intervention or polling loops.
 
 **Tier 1 — Resource Subscription (baseline, zero-token):**
 When any signal is inserted, the background watcher emits `notifications/resources/updated` on
@@ -486,7 +485,7 @@ The subscription is explicit — calling `tur message send`/`read`/`ack` also re
 subscriber when a live `ctx` is available, but `tur-adm signal subscribe` lets any harness opt in without first
 invoking a signal tool.
 
-**Known limitations (see REV-0010):**
+**Known limitations:**
 * Rate limiting and anti-cascade guards are **per-process**, not global across Distributed Manifestations.
 * The `tur://session/{session_id}/signals` MCP resource is session-scoped (all signals); the harness filters by
   recipient locally.
@@ -494,7 +493,7 @@ invoking a signal tool.
 
 ---
 
-### 22. Dynamic Epistemic Elevation & Principle Crystallization (`tur evolve`, EP-0138)
+### 22. Dynamic Epistemic Elevation & Principle Crystallization (`tur evolve`)
 
 **Principle Staging:** Promotes lived session memories through a five-tier epistemological spectrum
 (Fact → Insight → Axiom → Core Memory → Principle) governed by the **Falsification Resistance Score Φ**.
