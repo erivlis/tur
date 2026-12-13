@@ -10,7 +10,7 @@ import uuid
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, TypeVar, cast
+from typing import Any, TypedDict, TypeVar, cast
 from uuid import UUID
 
 import yaml
@@ -49,6 +49,23 @@ LOCKS_DIRNAME = '.locks'
 DEFAULT_SESSION_RETENTION_HORIZON = 20
 ALEPH_CONSERVED_MSG = 'Status: Conserved. Aleph: Restored. Carry on, Lion.'
 SAFE_IDENTIFIER_REGEX = SAFE_IDENTIFIER_RE
+
+
+class SignalRecord(TypedDict):
+    """Typed shape of a signal row projected by ``get_signals_since``.
+
+    Mirrors the columns of the SQLite ``signals`` table used by the EP-0123
+    reactive signal watcher.
+    """
+
+    id: str
+    sequence: int
+    timestamp: str
+    sender: str
+    recipient: str
+    type: str
+    content: str
+    vector_clock: str
 
 
 def _to_naive_timestamp(dt: datetime) -> datetime:
@@ -602,6 +619,7 @@ def init_db(conn: sqlite3.Connection):
                      'inform',
                      'query',
                      'delegate',
+                     'urgent',
                      'ack',
                      'warn',
                      'sleep_event',
@@ -1092,7 +1110,7 @@ def get_signals_since(
     since_sequence: int = 0,
     unread_only: bool = True,
     limit: int = 50,
-) -> list[dict]:
+) -> list[SignalRecord]:
     """
     Returns signals with sequence strictly greater than ``since_sequence`` for the given session.
 

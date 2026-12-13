@@ -9,7 +9,7 @@ import sys
 import time
 from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import asynccontextmanager
-from typing import Any, Literal, cast
+from typing import Any, Literal, Protocol, cast
 
 import anyio
 import anyio.from_thread
@@ -24,6 +24,7 @@ from tur.metrics import CognitiveMetrics, compute_persona_metrics
 from tur.models import HarnessDelegationError, Memory, MemoryScope, MemoryType, SessionAlreadyConsolidatedError
 from tur.persona import get_active_persona_id, get_persona_path
 from tur.session import (
+    SignalRecord,
     ack_messages_logic,
     end_session_logic,
     ensure_session_not_consolidated,
@@ -31,6 +32,7 @@ from tur.session import (
     get_persona_status_summary,
     get_signals_since,
     hydrate_session_state,
+    is_safe_identifier,
     list_agents_logic,
     load_session_index,
     message_logic,
@@ -47,6 +49,29 @@ from tur.session import (
 ERROR_NO_ACTIVE_SESSION = 'No active session ID found.'
 
 logger = logging.getLogger('tur.mcp')
+
+
+class _SignalServerSession(Protocol):
+    """Minimal structural interface for the MCP server session used by the watcher.
+
+    Replaces ``Any`` for ``server_session`` parameters (Russell module: strict
+    type safety). Only the members the EP-0123 watcher actually touches are
+    declared here.
+    """
+
+    async def send_resource_updated(self, uri: str) -> None: ...
+
+    async def create_message(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        max_tokens: int,
+        metadata: dict[str, Any] | None = None,
+    ) -> Any: ...
+
+    @property
+    def client_params(self) -> Any: ...
+
 
 
 @asynccontextmanager
@@ -108,16 +133,18 @@ class SignalDeliveryState:
 
     def __init__(self) -> None:
         self._subscribers: dict[str, dict[str, Any]] = {}
+        self._subscriber_last_seen: dict[tuple[str, str], float] = {}
         self._watch_cursor: dict[tuple[str, str], int] = {}
         self._sampling_dispatches: dict[str, list[float]] = {}
         self._sampling_depth: dict[tuple[str, str], int] = {}
 
     # --- Subscriber management ---
     def register_subscriber(
-        self, session_id: str, agent_id: str, server_session: Any
+        self, session_id: str, agent_id: str, server_session: _SignalServerSession
     ) -> None:
         """Register a live MCP session so the watcher can push notifications to it."""
         self._subscribers.setdefault(session_id, {})[agent_id] = server_session
+        self._subscriber_last_seen[(session_id, agent_id)] = time.monotonic()
 
     def unregister_subscriber(self, session_id: str, agent_id: str) -> None:
         """Drop a subscriber when its session/agent goes away."""
@@ -126,6 +153,7 @@ class SignalDeliveryState:
             agents.pop(agent_id, None)
             if not agents:
                 del self._subscribers[session_id]
+        self._subscriber_last_seen.pop((session_id, agent_id), None)
 
     def iter_subscribers(self) -> Iterator[tuple[str, str, Any]]:
         """Yield (session_id, agent_id, server_session) for all live subscribers."""
@@ -138,6 +166,11 @@ class SignalDeliveryState:
         """True if at least one subscriber is registered (watchers can skip DB polling otherwise)."""
         return bool(self._subscribers)
 
+    def touch_subscriber(self, session_id: str, agent_id: str) -> None:
+        """Update the last-seen timestamp for a subscriber (called on every signal tool interaction)."""
+        if (session_id, agent_id) in self._subscriber_last_seen:
+            self._subscriber_last_seen[(session_id, agent_id)] = time.monotonic()
+
     # --- Watch cursor ---
     def get_cursor(self, session_id: str, agent_id: str) -> int:
         return self._watch_cursor.get((session_id, agent_id), 0)
@@ -145,16 +178,31 @@ class SignalDeliveryState:
     def set_cursor(self, session_id: str, agent_id: str, sequence: int) -> None:
         self._watch_cursor[(session_id, agent_id)] = sequence
 
-    def prune_idle(self, max_sessions: int = 1000) -> None:
-        """Bound subscriber/cursor growth to cap entropy accumulation."""
-        if len(self._subscribers) <= max_sessions:
-            return
-        # Drop the oldest sessions first (dict preserves insertion order).
-        for session_id in list(self._subscribers.keys())[: len(self._subscribers) - max_sessions]:
-            del self._subscribers[session_id]
-            for key in list(self._watch_cursor.keys()):
-                if key[0] == session_id:
-                    del self._watch_cursor[key]
+    def prune_idle(self, max_sessions: int = 1000, idle_ttl_seconds: float = 300.0) -> None:
+        """Bound subscriber/cursor growth to cap entropy accumulation.
+
+        Removes subscribers that have been idle longer than ``idle_ttl_seconds``,
+        and caps the total subscriber count at ``max_sessions`` by dropping the
+        oldest entries. Prevents unbounded memory growth from disconnected or
+        abandoned harnesses.
+        """
+        now = time.monotonic()
+        cutoff = now - idle_ttl_seconds
+
+        # Drop idle subscribers first.
+        idle_keys = [
+            key
+            for key, last_seen in self._subscriber_last_seen.items()
+            if last_seen < cutoff
+        ]
+        for session_id, agent_id in idle_keys:
+            self.unregister_subscriber(session_id, agent_id)
+
+        # Then cap total count by insertion order.
+        if len(self._subscribers) > max_sessions:
+            for session_id in list(self._subscribers.keys())[: len(self._subscribers) - max_sessions]:
+                for agent_id in list(self._subscribers.get(session_id, {}).keys()):
+                    self.unregister_subscriber(session_id, agent_id)
 
     # --- Rate limiter (Tier 2) ---
     def sampling_rate_allowed(self, session_id: str) -> bool:
@@ -195,7 +243,7 @@ class SignalDeliveryState:
 signal_delivery_state = SignalDeliveryState()
 
 
-def _client_supports_sampling(server_session: Any) -> bool:
+def _client_supports_sampling(server_session: _SignalServerSession) -> bool:
     """Capability negotiation: True only if the client advertised sampling: {}."""
     client_params = getattr(server_session, 'client_params', None)
     if client_params is None:
@@ -209,8 +257,8 @@ def _client_supports_sampling(server_session: Any) -> bool:
 async def _dispatch_tier2_sampling(
     session_id: str,
     agent_id: str,
-    urgent_signals: list[dict],
-    server_session: Any,
+    urgent_signals: list[SignalRecord],
+    server_session: _SignalServerSession,
 ) -> None:
     """
     Tier 2: conditional MCP Sampling escalation for urgent/delegate signals.
@@ -1008,6 +1056,7 @@ def send_message(
 
     Registers the calling MCP session as a signal subscriber so the EP-0123 watcher
     can push Tier 1 resource notifications and Tier 2 sampling escalations to it.
+    Resets the anti-cascade sampling depth for the sender.
     """
     sess_id = _active_session_id or get_active_session_id()
     if not sess_id:
@@ -1017,7 +1066,9 @@ def send_message(
         raise ValueError(f"Namespace violation: sender_id '{sender_id}' does not match calling agent '{env_agent_id}'.")
     sender = sender_id or env_agent_id or 'mcp_agent'
     if ctx is not None:
-        signal_delivery_state.register_subscriber(sess_id, sender, ctx.session)
+        signal_delivery_state.register_subscriber(sess_id, sender, cast(_SignalServerSession, ctx.session))
+        signal_delivery_state.touch_subscriber(sess_id, sender)
+    signal_delivery_state.reset_sampling_depth(sess_id, sender)
     return message_logic(sess_id, sender, to, content, type, vector_clock=vector_clock)
 
 
@@ -1032,6 +1083,7 @@ def read_messages(
     Retrieves incoming messages directed to the agent or its namespaces with causal partial order delivery.
 
     Registers the calling MCP session as a signal subscriber for EP-0123 delivery.
+    Resets the anti-cascade sampling depth for the reader.
     """
     sess_id = _active_session_id or get_active_session_id()
     if not sess_id:
@@ -1041,7 +1093,9 @@ def read_messages(
         raise ValueError(f"Namespace violation: agent_id '{agent_id}' does not match calling agent '{env_agent_id}'.")
     active_agent = agent_id or env_agent_id or 'mcp_agent'
     if ctx is not None:
-        signal_delivery_state.register_subscriber(sess_id, active_agent, ctx.session)
+        signal_delivery_state.register_subscriber(sess_id, active_agent, cast(_SignalServerSession, ctx.session))
+        signal_delivery_state.touch_subscriber(sess_id, active_agent)
+    signal_delivery_state.reset_sampling_depth(sess_id, active_agent)
     return read_messages_logic(sess_id, active_agent, unread_only, causal_delivery=causal_delivery)
 
 
@@ -1065,7 +1119,8 @@ def ack_messages(
         raise ValueError(f"Namespace violation: agent_id '{agent_id}' does not match calling agent '{env_agent_id}'.")
     active_agent = agent_id or env_agent_id or 'mcp_agent'
     if ctx is not None:
-        signal_delivery_state.register_subscriber(sess_id, active_agent, ctx.session)
+        signal_delivery_state.register_subscriber(sess_id, active_agent, cast(_SignalServerSession, ctx.session))
+        signal_delivery_state.touch_subscriber(sess_id, active_agent)
     if not message_ids:
         return 'No message IDs provided.'
     result = ack_messages_logic(sess_id, active_agent, message_ids)
@@ -1100,7 +1155,8 @@ def signal_subscribe(
     active_agent = agent_id or env_agent_id or 'mcp_agent'
     if ctx is None:
         raise ValueError('signal_subscribe requires a live MCP context (ctx).')
-    signal_delivery_state.register_subscriber(sess_id, active_agent, ctx.session)
+    signal_delivery_state.register_subscriber(sess_id, active_agent, cast(_SignalServerSession, ctx.session))
+    signal_delivery_state.touch_subscriber(sess_id, active_agent)
     return f'Subscribed {active_agent} to signal delivery in session {sess_id}.'
 
 

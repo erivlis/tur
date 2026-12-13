@@ -10,7 +10,7 @@ import contextlib
 import json
 import time
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 import yaml
@@ -196,7 +196,7 @@ def test_client_supports_sampling_false_when_no_client_params():
 async def test_dispatch_tier2_sampling_calls_create_message():
     _reset_signal_state()
     server_session = _make_server_session(sampling=MagicMock())
-    server_session.create_message = MagicMock(return_value=MagicMock())
+    server_session.create_message = AsyncMock(return_value=MagicMock())
 
     urgent = [
         {
@@ -397,3 +397,122 @@ async def test_watcher_triggers_tier2_for_urgent(monkeypatch):
     kwargs = fake_session.create_message.call_args.kwargs
     assert kwargs['max_tokens'] == 400
     assert kwargs['metadata'] == {'X-Tur-Sampling-Depth': '1'}
+
+
+# ---------------------------------------------------------------------------
+# P2: Watcher integration test against real SQLite DB
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_watcher_integration_real_db(signal_workspace):
+    """End-to-end: real signal insert -> watcher _watch_once -> resource notification."""
+    _reset_signal_state()
+    _, _ = signal_workspace
+    session_id = 'sess_watch_integration'
+
+    _start_agents(session_id)
+
+    # Insert a real signal into the SQLite DB
+    session.signal_logic(
+        session_id, sender='agent_A', recipient='agent_B', content='integration ping', type_='urgent'
+    )
+
+    # Register a fake subscriber for agent_B
+    fake_session = MagicMock()
+    fake_session.send_resource_updated = MagicMock()
+    fake_session.create_message = AsyncMock(return_value=MagicMock())
+    mcp_server.signal_delivery_state.register_subscriber(session_id, 'agent_B', fake_session)
+
+    # Monkeypatch get_signals_since to use the real DB (not mocked)
+    # _watch_once calls mcp_server.get_signals_since which is the real function
+    # since we didn't monkeypatch it.
+
+    await mcp_server._watch_once()
+
+    # Tier 1: resource notification should have been emitted
+    fake_session.send_resource_updated.assert_called_once()
+    assert fake_session.send_resource_updated.call_args[0][0] == f'tur://session/{session_id}/signals'
+
+    # Tier 2: urgent signal should trigger sampling
+    fake_session.create_message.assert_called_once()
+    kwargs = fake_session.create_message.call_args.kwargs
+    assert kwargs['max_tokens'] == 400
+
+    # Verify cursor advanced
+    cursor = mcp_server.signal_delivery_state.get_cursor(session_id, 'agent_B')
+    assert cursor > 0
+
+
+# ---------------------------------------------------------------------------
+# P2: Concurrency test for rate limiter and depth guard
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_sampling_rate_limiter_concurrency():
+    """Concurrent calls to sampling_rate_allowed must respect the 2/minute limit."""
+    _reset_signal_state()
+    session_id = 'sess_conc_rate'
+
+    allowed_count = 0
+    lock = asyncio.Lock()
+
+    async def try_dispatch():
+        nonlocal allowed_count
+        if mcp_server.signal_delivery_state.sampling_rate_allowed(session_id):
+            async with lock:
+                allowed_count += 1
+
+    # Fire 10 concurrent requests; only 2 should be allowed
+    await asyncio.gather(*[try_dispatch() for _ in range(10)])
+    assert allowed_count == 2
+
+
+@pytest.mark.asyncio
+async def test_anti_cascade_depth_concurrency():
+    """Concurrent _dispatch_tier2_sampling calls must not cascade (depth guard)."""
+    _reset_signal_state()
+    session_id = 'sess_conc_depth'
+    agent_id = 'agent_conc'
+
+    # Use a suspending mock so the depth guard has a window to block re-entry.
+    release = asyncio.Event()
+
+    async def suspend_side_effect(*args, **kwargs):
+        await release.wait()
+        return MagicMock()
+
+    server_session = _make_server_session(sampling=MagicMock())
+    server_session.create_message = AsyncMock(side_effect=suspend_side_effect)
+
+    dispatch_count = 0
+    lock = asyncio.Lock()
+
+    async def try_dispatch():
+        nonlocal dispatch_count
+        urgent = [
+            {
+                'id': 'sig_c',
+                'sequence': 1,
+                'type': 'urgent',
+                'sender': 'agent_A',
+                'recipient': agent_id,
+                'content': 'concurrent urgent',
+            }
+        ]
+        await mcp_server._dispatch_tier2_sampling(session_id, agent_id, urgent, server_session)
+        async with lock:
+            dispatch_count += 1
+
+    # Fire 5 concurrent dispatches; only 1 should pass the depth guard.
+    tasks = [asyncio.create_task(try_dispatch()) for _ in range(5)]
+    await asyncio.sleep(0.05)  # let coroutines start and hit the suspending mock
+
+    # Only 1 dispatch should have reached create_message (the others blocked by depth guard)
+    assert server_session.create_message.call_count == 1
+
+    # Release the suspended call and let everything complete
+    release.set()
+    await asyncio.gather(*tasks)
+
+    assert dispatch_count == 5  # All 5 coroutines completed
+    server_session.create_message.assert_called_once()
