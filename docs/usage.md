@@ -221,7 +221,9 @@ tur-adm memory list --include-archived
 ### 8. Measure Cognitive Complexity & Spectral Health (`metrics`)
 
 Calculates the "Constraint Dimensionality" ($C_p$), static token weight, and **Spectral Graph Metrics** (algebraic
-connectivity $\lambda_2$, Louvain modularity $Q$, community clusters) of a persona.
+connectivity $\lambda_2$, Louvain modularity $Q$, community clusters) of a persona. Also computes **Simplicial
+Homology Betti numbers** (EP-0139): β₀ (connected components / knowledge silos), β₁ (circular reasoning loops), and
+β₂ (epistemic voids / hollow related-fact clusters).
 
 ```shell
 tur metrics
@@ -229,6 +231,13 @@ tur metrics
 # Output as structured JSON
 tur metrics --json
 ```
+
+**Betti Number Interpretation:**
+* β₀ > 1 → Knowledge silos detected (disconnected components)
+* β₁ > 0 → Circular reasoning loops detected (A ⟹ B ⟹ C ⟹ A)
+* β₂ > 0 → Epistemic voids detected (hollow related-fact clusters)
+
+---
 
 ### 9. Forget a Memory (`forget`)
 
@@ -485,7 +494,49 @@ invoking a signal tool.
 
 ---
 
-### 22. Task Coordination & Context Preservation (`task`)
+### 22. Dynamic Epistemic Elevation & Principle Crystallization (`tur evolve`, EP-0138)
+
+**Principle Staging:** Promotes lived session memories through a five-tier epistemological spectrum
+(Fact → Insight → Axiom → Core Memory → Principle) governed by the **Falsification Resistance Score Φ**.
+Constitutional Principles require sovereign human ratification via `tur-adm persona approve-principle`.
+
+**Tiered Elevation:**
+
+| Φ Score | Transition | Tier | Human Approval |
+|:--------|:-----------|:-----|:---------------|
+| Φ ≥ 5.0 | Fact → Insight | L1 | No |
+| Φ ≥ 15.0 | Insight → Axiom | L2 | No |
+| Φ ≥ 30.0 | Axiom → Core Memory | L3 | Yes (`tur-adm memory approve`) |
+| Φ ≥ 50.0 | Core Memory → Principle | L4 | Yes (`tur-adm persona approve-principle`) |
+
+```shell
+# Stage a memory as a Core Memory (pending approval)
+tur evolve <memory-id> --type core \
+  --core-type existential_alignment \
+  --derived-principle "Always verify provenance before acting" \
+  --ethical-covenant "Never act on unverified data"
+
+# Stage a memory as a Constitutional Principle (pending sovereign ratification)
+tur evolve <memory-id> --type principle \
+  --principle-name "Epistemic Provenance" \
+  --principle-avatar "Spinoza" \
+  --principle-weight 1.5 \
+  --principle-justification "Proven indispensable across 40 sessions for preventing hallucinations"
+
+# List pending principles awaiting ratification
+tur-adm persona pending-principles
+
+# Ratify a staged principle into the persona constitution
+tur-adm persona approve-principle <memory-id>
+```
+
+The Phi score ($\Phi = \text{corroboration} - 2 \times \text{refutation} + 0.5 \times \text{degree\_centrality}$)
+quantifies a memory's resistance to falsification. Higher Φ scores indicate more durable, well-corroborated
+knowledge suitable for crystallization into constitutional Principles.
+
+---
+
+### 23. Task Coordination & Context Preservation (`task`)
 
 **Operational Lifecycles:** Lossless tactical task management across agent manifestations, preventing
 the "amnesia of specifics". Manages structured task coordinates (`task:<task_id>`), progress checklists, and handovers
@@ -522,7 +573,7 @@ tur task handover --note "Completed items 1 and 2, pausing for review"
 tur task complete
 ```
 
-### 23. Shared Session Board (`tur board`)
+### 24. Shared Session Board (`tur board`)
 
 **Blackboard Coordination:** Shared key-value coordinate storage for distributed manifestations to publish and query
 state parameters within the active session.
@@ -542,7 +593,7 @@ tur board clear current_epoch
 tur board clear --all
 ```
 
-### 24. Distributed Manifestations (`tur agent`)
+### 25. Distributed Manifestations (`tur agent`)
 
 **Manifestation Discovery:** Inspect registered manifestations sharing the active session.
 
@@ -554,7 +605,7 @@ tur agent list
 tur agent list --json
 ```
 
-### 25. Storage Migrations & Backups (`migrate`, `rollback`, `backups`)
+### 26. Storage Migrations & Backups (`migrate`, `rollback`, `backups`)
 
 Administrative commands for evolving on-disk Tur storage schemas via the 5-stage atomic migration lifecycle (pre-flight audit, read-only tarball snapshot, out-of-place `.staging-<uuid>` transformation, semantic + Merkle verification, and atomic swap):
 
