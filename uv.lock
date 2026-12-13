@@ -15,6 +15,18 @@ resolution-markers = [
 ]
 
 [[package]]
+name = "algebrax"
+version = "0.20.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "mappingtools" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/d8/42/c180601b18ba0704f65bbb28d1c761f1c010dd7b9b0d6f4b6c1c3b9e76d9/algebrax-0.20.0.tar.gz", hash = "sha256:50e8d267d51ca00a8e5ac54cf9ca76dd6d01ae234e08816749bdaa79e3532bc4", size = 55049600, upload-time = "2026-12-08T14:48:46.421Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/29/1b/a0cbe8522b2dfe2a0006e1dec24d341556123b6808fca895b83b7894c7eb/algebrax-0.20.0-py3-none-any.whl", hash = "sha256:8742e78209e0af7b751d47427518820f4f6b7aa8492edb7809e06446add77239", size = 584530, upload-time = "2026-12-08T14:48:41.709Z" },
+]
+
+[[package]]
 name = "annotated-doc"
 version = "0.0.7"
 source = { registry = "https://pypi.org/simple" }
@@ -879,6 +891,19 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/58/c3/5874a194e9591b77b316f1cf4068b5b34abcf2a09e8e40915e89e6346e20/library_skills-0.0.21.tar.gz", hash = "sha256:285b7d8b8f5d772478ac89ed6ca9fa45ca0ac695e2425a43df68930f47a59004", size = 45965, upload-time = "2026-11-13T16:37:48.696Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/ba/f9/9b614f03edbad5a0ba9357da612ebb9fd37a59844cb68e743f8681655f05/library_skills-0.0.21-py3-none-any.whl", hash = "sha256:c0a5b79afcfcb922e004e757bda25c88b04ad8945d826b9d939b474b7bf5fabe", size = 24901, upload-time = "2026-11-13T16:37:47.802Z" },
+]
+
+[[package]]
+name = "mappingtools"
+version = "0.19.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "deprecated", version = "1.3.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
+    { name = "deprecated", version = "3.0.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version == '3.12.*'" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/24/c7/64d09e7a69565e1382a2b65a5097462ee9a1d36ed2b5857453d00d0442a2/mappingtools-0.19.0.tar.gz", hash = "sha256:61d733453acd5621cc84824f887b18b5894ac9aa2e7ac10cbcd869ce7b5fde8c", size = 754180, upload-time = "2026-10-16T22:22:14.006Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/f3/5f/10bb692d169ad9eab5187b9ea4b5ff84aa481c05020210d109f2119d45ce/mappingtools-0.19.0-py3-none-any.whl", hash = "sha256:fe03ba9afb4192e737056cd1f77e1bccdd783d88eb08c22cbbc508a71eade169", size = 42816, upload-time = "2026-10-16T22:22:12.933Z" },
 ]
 
 [[package]]
@@ -2646,8 +2671,10 @@ name = "tur"
 version = "0.17.0"
 source = { editable = "." }
 dependencies = [
+    { name = "algebrax" },
     { name = "filelock" },
     { name = "jinja2" },
+    { name = "mappingtools" },
     { name = "networkx", version = "3.6.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
     { name = "networkx", version = "3.7", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
     { name = "platformdirs" },
@@ -2658,6 +2685,10 @@ dependencies = [
 ]
 
 [package.optional-dependencies]
+algebra = [
+    { name = "algebrax" },
+    { name = "mappingtools" },
+]
 embeddings = [
     { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
     { name = "numpy", version = "2.5.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
@@ -2701,9 +2732,13 @@ test = [
 
 [package.metadata]
 requires-dist = [
+    { name = "algebrax", specifier = ">=0.20.0" },
+    { name = "algebrax", marker = "extra == 'algebra'", specifier = ">=0.20.0" },
     { name = "filelock", specifier = ">=3.14.0" },
     { name = "google-genai", marker = "extra == 'gemini'" },
     { name = "jinja2", specifier = ">=3.1.0" },
+    { name = "mappingtools", specifier = ">=0.19.0" },
+    { name = "mappingtools", marker = "extra == 'algebra'", specifier = ">=0.19.0" },
     { name = "mcp", marker = "extra == 'mcp'", specifier = ">=2.0.0,<3.0.0" },
     { name = "mcp-types", marker = "extra == 'mcp'", specifier = ">=0.1.0" },
     { name = "networkx", specifier = ">=3.6" },
@@ -2716,7 +2751,7 @@ requires-dist = [
     { name = "tokenizers", marker = "extra == 'embeddings'", specifier = ">=0.19.0" },
     { name = "typer", specifier = ">=0.12.0" },
 ]
-provides-extras = ["embeddings", "gemini", "mcp"]
+provides-extras = ["embeddings", "gemini", "mcp", "algebra"]
 
 [package.metadata.requires-dev]
 dev = [

@@ -2,7 +2,7 @@
 title: "EP-0139: Tensor-Algebraic Provenance and Simplicial Homology via AlgebraX"
 description: "Integrates AlgebraX's AlgebraicTrie for sparse tensor provenance semirings (N[X]) in multi-agent consensus, lattice-based truth maintenance, and simplicial homology (Betti numbers) for cognitive void detection."
 icon: lucide/shapes
-status: draft
+status: Implemented
 ---
 
 # EP-0139: Tensor-Algebraic Provenance and Simplicial Homology via AlgebraX
@@ -163,3 +163,14 @@ To preserve Tur's minimal core runtime footprint:
 
 * **2026-08-28:**
     * Initial Draft authored based on the August 28, 2026 Architectural Crystallization.
+* **2026-12-13:**
+    * Implemented (status Draft -> Implemented).
+    * Created `src/tur/algebra/` package with `ProvenanceTensor` (3D sparse provenance
+      tensor via AlgebraicTrie over N[X] semiring) and `CognitiveHomology` (simplicial
+      homology with Betti numbers β₀, β₁, β₂ via SimplicialComplex).
+    * Extended `src/tur/metrics.py` with Betti number computation in
+      `CognitiveMetrics.compute_betti_numbers()` and `betti_0`/`betti_1`/`betti_2`
+      fields on `MetricsReport`.
+    * Added `[algebra]` optional dependency extra (`algebrax>=0.20.0`,
+      `mappingtools>=0.19.0`) to pyproject.toml.
+    * 16 tests in `tests/test_algebra.py`; full suite 529 passed, ruff clean.

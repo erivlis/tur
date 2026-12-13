@@ -248,7 +248,7 @@ The maturation of the 100-series proposals produces eight emergent architectural
     * **Graph-Theoretic Semantic Subgraph Retrieval and Topological Cognitive Metrics (EP-0136) [Status: Implemented]:** Adopting
       NetworkX for HippoRAG Personalized PageRank associative retrieval, Louvain community clustering, `--effort <0-10>`
       modulation, and Fiedler eigenvalue ($\lambda_2$) diagnostics.
-    * **Tensor-Algebraic Provenance and Simplicial Homology via AlgebraX (EP-0139) [Status: Draft]:** Modeling memory as a
+    * **Tensor-Algebraic Provenance and Simplicial Homology via AlgebraX (EP-0139) [Status: Implemented]:** Modeling memory as a
       3D sparse tensor (`AlgebraicTrie`) for $\mathbb{N}[X]$ semiring contractions and Betti number ($\beta_1, \beta_2$)
       void detection.
     * **Zero-Dependency Dense Semantic Embeddings and ONNX Vector Retrieval (EP-0144) [Status: Implemented]:** Introducing

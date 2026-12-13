@@ -59,6 +59,21 @@ class CognitiveMetrics:
         unique_words = set(words)
         return round(len(unique_words) / len(words), 3)
 
+    @staticmethod
+    def compute_betti_numbers(graph: Any) -> dict[int, int]:
+        """
+        Compute simplicial homology Betti numbers (β₀, β₁, β₂) for a cognitive graph.
+
+        Requires the ``[algebra]`` extra (algebrax). Returns all zeros if the
+        extra is not installed.
+        """
+        try:
+            from tur.algebra.homology import betti_from_graph
+
+            return betti_from_graph(graph, max_k=2)
+        except ImportError:
+            return {0: 0, 1: 0, 2: 0}
+
 
 # Backwards compatibility alias
 CognitiveTelemetry = CognitiveMetrics
@@ -85,6 +100,9 @@ class MetricsReport(BaseModel):
     connectivity_status: str = 'No Graph'
     modularity_score: float = 0.0
     is_connected: bool = True
+    betti_0: int = 0
+    betti_1: int = 0
+    betti_2: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -92,6 +110,7 @@ class MetricsReport(BaseModel):
             'persona_name': self.persona_name,
             'num_principles': self.num_principles,
             'constraint_dimensionality': self.constraint_dimensionality,
+            'rating_class': self.rating_class,
             'class': self.rating_class,
             'static_token_cost': self.static_token_cost,
             'char_count': self.char_count,
@@ -103,6 +122,9 @@ class MetricsReport(BaseModel):
             'connectivity_status': self.connectivity_status,
             'modularity_score': self.modularity_score,
             'is_connected': self.is_connected,
+            'betti_0': self.betti_0,
+            'betti_1': self.betti_1,
+            'betti_2': self.betti_2,
         }
 
 
@@ -135,6 +157,7 @@ def compute_persona_metrics(identifier: str | None = None) -> MetricsReport:
     # Compute graph topological metrics via unified loader
     l2_graph = load_cognitive_map(persona_dir) or nx.DiGraph()
     spectral = CognitiveGraphEngine(l2_graph).compute_spectral_health()
+    betti = CognitiveMetrics.compute_betti_numbers(l2_graph)
 
     return MetricsReport(
         persona_id=active_id,
@@ -152,6 +175,9 @@ def compute_persona_metrics(identifier: str | None = None) -> MetricsReport:
         connectivity_status=str(spectral['connectivity_status']),
         modularity_score=float(spectral['modularity_score']),
         is_connected=bool(spectral['is_connected']),
+        betti_0=int(betti.get(0, 0)),
+        betti_1=int(betti.get(1, 0)),
+        betti_2=int(betti.get(2, 0)),
     )
 
 
