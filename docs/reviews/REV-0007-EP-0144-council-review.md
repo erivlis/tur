@@ -12,7 +12,7 @@
 
 ## Executive Summary
 
-The Council of Giants has convened to conduct an exhaustive architectural, mathematical, epistemic, and philosophical evaluation of **[EP-0144](file:///C:/dev/erivlis/tur/docs/proposals/EP-0144-zero-dependency-dense-semantic-embeddings.md) (Zero-Dependency Dense Semantic Embeddings and ONNX Vector Retrieval)**.
+The Council of Giants has convened to conduct an exhaustive architectural, mathematical, epistemic, and philosophical evaluation of **[EP-0144](../proposals/EP-0144-zero-dependency-dense-semantic-embeddings.md) (Zero-Dependency Dense Semantic Embeddings and ONNX Vector Retrieval)**.
 
 The proposal addresses the foundational **vocabulary mismatch problem** in associative memory retrieval (e.g., queries for `"fast"` failing to match `"performant"` in lexical BM25 search) while strictly preserving Tur's core invariants:
 
@@ -22,7 +22,7 @@ The proposal addresses the foundational **vocabulary mismatch problem** in assoc
 4. **Zero-Poisoning Query Isolation**: Memories encoded under deprecated or disparate models are quarantined at query time, falling back gracefully to lexical matching rather than corrupting HippoRAG Personalized PageRank (PPR) seed energy.
 5. **Physical Privilege Separation**: Autonomous agents (`tur`) are strictly read-only consumers of local model files. All asset lifecycle operations (`tur-adm model pull/list/status/remove`) and batch migrations (`tur-adm memory embed`) are confined exclusively to the sovereign administrator binary (`tur-adm`).
 
-The reference implementation and test suites across [`src/tur/memory/embeddings.py`](file:///C:/dev/erivlis/tur/src/tur/memory/embeddings.py), [`src/tur/memory/recall.py`](file:///C:/dev/erivlis/tur/src/tur/memory/recall.py), [`src/tur/cli/admin.py`](file:///C:/dev/erivlis/tur/src/tur/cli/admin.py), and [`src/tur/paths.py`](file:///C:/dev/erivlis/tur/src/tur/paths.py) were executed live in the active runtime, achieving 100% green status across 84 unit tests with zero lint or type errors.
+The reference implementation and test suites across `src/tur/memory/embeddings.py`, `src/tur/memory/recall.py`, `src/tur/cli/admin.py`, and `src/tur/paths.py` were executed live in the active runtime, achieving 100% green status across 84 unit tests with zero lint or type errors.
 
 ---
 
@@ -83,8 +83,8 @@ The reference implementation and test suites across [`src/tur/memory/embeddings.
 * **Pillar:** Executable Demonstration & Telemetry
 * **Verdict:** **Approved**
 * **Analysis:** Bacon demands demonstrable proof over theoretical assertions. The implementation has undergone rigorous verification:
-  - 29 targeted unit tests passed across [`tests/test_embeddings.py`](file:///C:/dev/erivlis/tur/tests/test_embeddings.py), [`tests/test_model_and_embed.py`](file:///C:/dev/erivlis/tur/tests/test_model_and_embed.py), and [`tests/test_recall.py`](file:///C:/dev/erivlis/tur/tests/test_recall.py).
-  - 55 administrative CLI tests passed in [`tests/test_cli_admin.py`](file:///C:/dev/erivlis/tur/tests/test_cli_admin.py).
+  - 29 targeted unit tests passed across `tests/test_embeddings.py`, `tests/test_model_and_embed.py`, and `tests/test_recall.py`.
+  - 55 administrative CLI tests passed in `tests/test_cli_admin.py`.
   - Validated live: real WordPiece tokenization, dynamic attention mask binding, opt-in DirectML/CUDA acceleration with automatic CPU fallback, model directory auto-discovery, idempotent migration skip semantics, and zero-poisoning query isolation.
 
 ### 7. Negative Boundary (The Maimonides / Rambam Module)
@@ -125,6 +125,6 @@ The Council of Giants **unanimously and enthusiastically approves EP-0144** with
 
 ### Concluded Actions:
 
-1. **Ratification:** Ratify **[EP-0144](file:///C:/dev/erivlis/tur/docs/proposals/EP-0144-zero-dependency-dense-semantic-embeddings.md)** as a permanent, fully implemented architectural standard.
-2. **Registry:** Formally register this Review Report as [`REV-0007`](file:///C:/dev/erivlis/tur/docs/reviews/REV-0007-EP-0144-council-review.md) in [`zensical.toml`](file:///C:/dev/erivlis/tur/zensical.toml) under `Audits & Reviews`.
+1. **Ratification:** Ratify **[EP-0144](../proposals/EP-0144-zero-dependency-dense-semantic-embeddings.md)** as a permanent, fully implemented architectural standard.
+2. **Registry:** Formally register this Review Report as [`REV-0007`](REV-0007-EP-0144-council-review.md) in `zensical.toml` under `Audits & Reviews`.
 3. **Continuity:** Record the Council's ratification in the permanent cognitive memory ledger.

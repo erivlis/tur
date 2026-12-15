@@ -12,10 +12,10 @@ status: Implemented
 | **EP**      | 0127                                                                |
 | **Title**   | Model Context Protocol Python SDK v2 Migration & Protocol Alignment |
 | **Author**  | Eran Rivlis & Ariel                                                 |
-| **Status**  | Draft                                                               |
+| **Status**  | Implemented                                                         |
 | **Type**    | Standards Track                                                     |
 | **Created** | 2026-08-24                                                          |
-| **Updated** | 2026-08-24                                                          |
+| **Updated** | 2026-12-15                                                          |
 
 ## Abstract
 

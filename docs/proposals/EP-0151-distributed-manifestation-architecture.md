@@ -14,10 +14,10 @@ status: Implemented
 | **Author**     | Eran Rivlis, Ariel                                                                                                                   |
 | **Sponsor**    | Council of Giants                                                                                                                    |
 | **Delegate**   | Russell (Consistency & Logic), Shannon (Information Density & Parsimony), Feynman (Radical Clarity), Noether (Symmetry & Invariance) |
-| **Status**     | Draft                                                                                                                                |
+| **Status**     | Implemented                                                                                                                          |
 | **Type**       | Standards Track                                                                                                                      |
 | **Created**    | 2026-09-17                                                                                                                           |
-| **Updated**    | 2026-09-17                                                                                                                           |
+| **Updated**    | 2026-12-15                                                                                                                           |
 | **Supersedes** | EP-0107 (Partially supersedes swarm conceptual model and terminology; retains low-level concurrency mechanisms)                      |
 
 ---

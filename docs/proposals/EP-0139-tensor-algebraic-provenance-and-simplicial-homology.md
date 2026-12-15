@@ -14,10 +14,10 @@ status: Implemented
 | **Author**   | Eran Rivlis <eran@rivlis.info>, Ariel                                      |
 | **Sponsor**  | Council of Giants                                                          |
 | **Delegate** | Noether (Conserved Algebraic Symmetries), Shannon (Information Topologies) |
-| **Status**   | Draft                                                                      |
+| **Status**   | Implemented                                                                |
 | **Type**     | Standards Track                                                            |
 | **Created**  | 2026-08-28                                                                 |
-| **Updated**  | 2026-08-28                                                                 |
+| **Updated**  | 2026-12-15                                                                 |
 
 ---
 
