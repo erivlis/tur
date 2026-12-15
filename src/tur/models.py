@@ -199,9 +199,7 @@ class Memory(BaseModel):
     corroboration_count: int = Field(
         default=0, ge=0, description='Number of corroborating observations across sessions'
     )
-    refutation_count: int = Field(
-        default=0, ge=0, description='Number of refutation events against this memory'
-    )
+    refutation_count: int = Field(default=0, ge=0, description='Number of refutation events against this memory')
     degree_centrality: float = Field(
         default=0.0, ge=0.0, description='Graph centrality measure in the L2 Cognitive Map'
     )

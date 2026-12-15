@@ -15,7 +15,7 @@ import os
 import random
 import socket
 import time
-from collections.abc import AsyncIterator, Callable, Iterator
+from collections.abc import AsyncGenerator, Callable, Generator, Iterator
 from contextlib import asynccontextmanager, contextmanager, suppress
 from pathlib import Path
 from typing import Any
@@ -259,7 +259,7 @@ def state_lock(
     timeout: float = DEFAULT_LOCK_TIMEOUT_SECONDS,
     poll_interval: float = DEFAULT_POLL_INTERVAL_SECONDS,
     max_poll_interval: float = MAX_POLL_INTERVAL_SECONDS,
-) -> Iterator[FileLock]:
+) -> Generator[FileLock]:
     """Synchronous lock context manager with fast probe and fallback timeout.
 
     1. Executes non-blocking probe (blocking=False) to acquire immediately.
@@ -289,7 +289,7 @@ async def async_state_lock(
     timeout: float = DEFAULT_LOCK_TIMEOUT_SECONDS,
     poll_interval: float = DEFAULT_POLL_INTERVAL_SECONDS,
     max_poll_interval: float = MAX_POLL_INTERVAL_SECONDS,
-) -> AsyncIterator[AsyncFileLock]:
+) -> AsyncGenerator[AsyncFileLock]:
     """Asynchronous lock context manager for non-blocking MCP tool endpoints.
 
     Provides dual-layer synchronization:

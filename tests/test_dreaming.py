@@ -339,6 +339,3 @@ def test_prompt_embeds_valid_json_schema(mock_workspace):
     parsed = json.loads(schema_line)
     assert 'properties' in parsed
     assert 'memories' in parsed['properties']
-
-
-

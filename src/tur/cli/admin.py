@@ -104,7 +104,6 @@ app.add_typer(contract_app, name='contract')
 app.add_typer(backups_app, name='backups')
 
 
-
 # -----------------------------------------------------------------------------
 # ARCHIVE EXTRACTION SECURITY HELPERS (CWE-22 / Tar Slip Prevention)
 # -----------------------------------------------------------------------------
@@ -161,7 +160,7 @@ def persona_init(
             pid, pname = apply_forge_output(forge_output)
             console.print(
                 f"[bold green]Persona '{pname}' ({pid})"
-                f" successfully created via PersonaForgeOutput contract.[/bold green]"
+                f' successfully created via PersonaForgeOutput contract.[/bold green]'
             )
         return
 
@@ -423,14 +422,10 @@ def persona_introspection(
                 raise ValueError(f"Invalid strategy '{strategy}'. Expected one of: {valid}.") from exc
 
         resolved_edge_types = (
-            list(custom_edge_types)
-            if custom_edge_types is not None
-            else list(current_cfg.ontology.custom_edge_types)
+            list(custom_edge_types) if custom_edge_types is not None else list(current_cfg.ontology.custom_edge_types)
         )
         resolved_node_types = (
-            list(custom_node_types)
-            if custom_node_types is not None
-            else list(current_cfg.ontology.custom_node_types)
+            list(custom_node_types) if custom_node_types is not None else list(current_cfg.ontology.custom_node_types)
         )
         new_ontology = OntologyConfig(
             custom_edge_types=resolved_edge_types,
@@ -450,9 +445,7 @@ def persona_introspection(
         IntrospectionAssembly(new_cfg)
 
         saved_path = _persist_persona_compaction(persona_dir, new_cfg)
-        console.print(
-            f"[green]Updated introspection configuration for '{label}' ({saved_path.name}).[/green]"
-        )
+        console.print(f"[green]Updated introspection configuration for '{label}' ({saved_path.name}).[/green]")
         _render_introspection_config_panel(label, new_cfg)
     except Exception as e:
         handle_cli_error(e, 'Error configuring persona introspection')
@@ -792,8 +785,7 @@ def persona_pending_principles(
         pending = [
             m
             for m in all_mems
-            if getattr(m, 'status', None) == 'pending_approval'
-            and getattr(m, 'elevation_level', 0) >= 4
+            if getattr(m, 'status', None) == 'pending_approval' and getattr(m, 'elevation_level', 0) >= 4
         ]
 
         if not pending:
@@ -821,9 +813,7 @@ def persona_pending_principles(
 
         console.print(table)
         console.print()
-        console.print(
-            'To ratify a principle into the persona constitution, run:'
-        )
+        console.print('To ratify a principle into the persona constitution, run:')
         console.print('  [bold]tur-adm persona approve-principle <id>[/bold]')
     except Exception as e:
         handle_cli_error(e, 'Error listing pending principles')
@@ -832,9 +822,7 @@ def persona_pending_principles(
 @persona_app.command('approve-principle')
 @require_human
 def persona_approve_principle(
-    memory_id: str = typer.Argument(
-        ..., help='The ID (hash) of the staged Core Memory principle to ratify.'
-    ),
+    memory_id: str = typer.Argument(..., help='The ID (hash) of the staged Core Memory principle to ratify.'),
     identifier: str | None = typer.Argument(
         None, help='The name or UUID of the persona. If omitted, uses the default.'
     ),
@@ -1406,9 +1394,9 @@ def session_prune(
         )
         prefix = '[DRY RUN] ' if dry_run else ''
         console.print(
-            f"[bold cyan]{prefix}Session prune complete:[/bold cyan] "
-            f"archived={len(summary['archived'])}, deleted={len(summary['deleted'])}, "
-            f"dbs_unlinked={len(summary['dbs_unlinked'])}, dbs_vacuumed={len(summary['dbs_vacuumed'])}"
+            f'[bold cyan]{prefix}Session prune complete:[/bold cyan] '
+            f'archived={len(summary["archived"])}, deleted={len(summary["deleted"])}, '
+            f'dbs_unlinked={len(summary["dbs_unlinked"])}, dbs_vacuumed={len(summary["dbs_vacuumed"])}'
         )
     except Exception as e:
         handle_cli_error(e, 'Error pruning sessions')
@@ -1905,7 +1893,6 @@ def model_remove(
 # -----------------------------------------------------------------------------
 
 
-
 @contract_app.command('list')
 def contract_list(
     json_output: bool = typer.Option(False, '--json', '-j', help='Output registered contracts as JSON.'),
@@ -1927,7 +1914,6 @@ def contract_list(
         ]
         print(json.dumps(data, indent=2))
         return
-
 
     table = Table(title='Registered Cognitive Skill Contracts', box=box.SIMPLE)
     table.add_column('Contract', style='bold cyan')
@@ -1968,7 +1954,6 @@ def contract_show(
     print(schema_json)
 
 
-
 @contract_app.command('validate')
 def contract_validate(
     contract_name: str = typer.Argument(..., help='Name or alias of the contract to validate against.'),
@@ -1997,7 +1982,7 @@ def contract_validate(
             validated = validate_contract(contract_name, p, is_output=not is_input)
             success_count += 1
             console.print(
-                f"[green]✓ Record {idx}: Valid {validated.__class__.__name__}"
+                f'[green]✓ Record {idx}: Valid {validated.__class__.__name__}'
                 f" payload for contract '{contract_name}'.[/green]"
             )
         except Exception as e:
@@ -2034,9 +2019,7 @@ def migrate_storage(
     dry_run: Annotated[
         bool, typer.Option('--dry-run', help='Run Stage 1 pre-flight audit and preview plan without modifying disk.')
     ] = False,
-    target: Annotated[
-        int | None, typer.Option('--target', min=1, help='Target storage schema version.')
-    ] = None,
+    target: Annotated[int | None, typer.Option('--target', min=1, help='Target storage schema version.')] = None,
     global_only: Annotated[
         bool, typer.Option('--global', help='Migrate global Traveler storage (~/.tur) only.')
     ] = False,
@@ -2171,9 +2154,7 @@ def _select_rollback_target(
         if len(matches) == 1:
             return matches[0]
         if len(matches) > 1:
-            raise ValueError(
-                f"Snapshot '{snapshot}' matches multiple storage banks; specify --global or --local."
-            )
+            raise ValueError(f"Snapshot '{snapshot}' matches multiple storage banks; specify --global or --local.")
         raise FileNotFoundError(f"Snapshot '{snapshot}' not found in global or local backup directories.")
 
     stores_with_snaps = [
@@ -2198,9 +2179,7 @@ def rollback_storage(
         str | None,
         typer.Option('--snapshot', help='Snapshot path, filename, or ID prefix (defaults to latest).'),
     ] = None,
-    global_only: Annotated[
-        bool, typer.Option('--global', help='Rollback global Traveler storage (~/.tur).')
-    ] = False,
+    global_only: Annotated[bool, typer.Option('--global', help='Rollback global Traveler storage (~/.tur).')] = False,
     local_only: Annotated[
         bool, typer.Option('--local', help='Rollback local workspace Terrain storage (.tur).')
     ] = False,

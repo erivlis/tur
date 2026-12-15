@@ -111,6 +111,7 @@ class TestContractSchemas:
             provenance=VerificationProvenance(git_sha='abcdef123456', context_ref='src/db.py#L10'),
         )
         assert inp.memory_id == 'concept-abc'
+        assert inp.provenance is not None
         assert inp.provenance.git_sha == 'abcdef123456'
 
         out = VerificationOutput(

@@ -4,7 +4,7 @@ import os
 import sys
 from datetime import datetime
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any
 from uuid import UUID, uuid4
 
 import typer
@@ -58,7 +58,7 @@ ERROR_NO_ACTIVE_SESSION_CLI = '[red]Error: No active session ID found.[/red]'
 class DefaultWriteCommandGroup(TyperGroup):
     """Typer group that implicitly routes unknown first arguments to 'write'."""
 
-    def parse_args(self, ctx: typer.Context, args: list[str]) -> list[str]:
+    def parse_args(self, ctx: Any, args: list[str]) -> list[str]:
         cmd_names = self.commands.keys()
         if args and not any(arg in cmd_names for arg in args) and not any(arg in ('--help', '-h') for arg in args):
             args = ['write', *list(args)]
@@ -68,7 +68,7 @@ class DefaultWriteCommandGroup(TyperGroup):
 class DefaultSendCommandGroup(TyperGroup):
     """Typer group that implicitly routes unknown first arguments to 'send'."""
 
-    def parse_args(self, ctx: typer.Context, args: list[str]) -> list[str]:
+    def parse_args(self, ctx: Any, args: list[str]) -> list[str]:
         cmd_names = self.commands.keys()
         if args and not any(arg in cmd_names for arg in args) and not any(arg in ('--help', '-h') for arg in args):
             args = ['send', *list(args)]
@@ -529,8 +529,7 @@ def _ensure_sleep_note_if_needed(
 ) -> str | None:
     if not resolved_session_id:
         console.print(
-            "[red]Error: No active session found. Run 'tur wake', pass '--session-id', "
-            "or provide '--from-log'.[/red]"
+            "[red]Error: No active session found. Run 'tur wake', pass '--session-id', or provide '--from-log'.[/red]"
         )
         raise typer.Exit(code=1)
     if note is not None and note.strip():
@@ -570,9 +569,7 @@ def sleep(
     commit: list[str] | None = typer.Option(
         None, '--commit', help='Structured JSON payload(s), file path(s), or glob(s) to commit directly.'
     ),
-    from_notes: bool = typer.Option(
-        False, '--from-notes', help='Distill memories from session notes (default).'
-    ),
+    from_notes: bool = typer.Option(False, '--from-notes', help='Distill memories from session notes (default).'),
     from_log: str | None = typer.Option(
         None, '--from-log', help='Legacy fallback: distill memories from an external harness log file.'
     ),
@@ -1433,9 +1430,7 @@ def verify(
         # Epistemic staleness checks
         stale_memories = memory_manager.get_stale_memories()
         if not json_output and stale_memories:
-            console.print(
-                f'[yellow]Detected {len(stale_memories)} stale/unanchored/refuted memories:[/yellow]'
-            )
+            console.print(f'[yellow]Detected {len(stale_memories)} stale/unanchored/refuted memories:[/yellow]')
             for mem, st, reason in stale_memories:
                 status_color = 'red' if st in ('stale', 'refuted') else 'dim'
                 console.print(f'  [{status_color}]• [{st.upper()}][/] {mem.id[:8]} ({mem.type.value}): {reason}')
@@ -1685,9 +1680,7 @@ def evolve(
 
         saved_path = memory_manager.save(core_mem)
         console.print(f"[green]Core Memory created and staged in 'pending_approval' status: {saved_path}[/green]")
-        console.print(
-            f'To approve and activate this axiom, run: [bold]tur-adm memory approve {core_mem.id[:8]}[/bold]'
-        )
+        console.print(f'To approve and activate this axiom, run: [bold]tur-adm memory approve {core_mem.id[:8]}[/bold]')
 
     elif elevation_type == 'principle':
         if not principle_name:
@@ -1755,8 +1748,8 @@ def _render_provenance_panel(info: dict) -> Panel:
     table.add_column('Value', style='white')
 
     table.add_row('Node ID', str(info['node_id']))
-    table.add_row('Type / Status', f"{info['type']} [dim]({info['status']})[/dim]")
-    table.add_row('Confidence', f"{info['confidence']:.4f}")
+    table.add_row('Type / Status', f'{info["type"]} [dim]({info["status"]})[/dim]')
+    table.add_row('Confidence', f'{info["confidence"]:.4f}')
     table.add_row('Pinned', 'yes' if info['pinned'] else 'no')
     decay_val = info.get('decay_rate')
     decay_str = f'{decay_val}' if decay_val is not None else 'default'
@@ -1764,12 +1757,12 @@ def _render_provenance_panel(info: dict) -> Panel:
     table.add_row('Apophatic Boundary', boundary_str)
     table.add_row('Content', str(info['content']))
     table.add_row('', '')
-    table.add_row('Provenance N[X]', f"[bold green]{info['provenance']}[/bold green]")
+    table.add_row('Provenance N[X]', f'[bold green]{info["provenance"]}[/bold green]')
     manifestations = ', '.join(info['manifestations']) if info['manifestations'] else 'none'
     table.add_row('Manifestations', manifestations)
-    table.add_row('Support / Degree', f"{info['total_support']} / {info['degree']}")
+    table.add_row('Support / Degree', f'{info["total_support"]} / {info["degree"]}')
     if info.get('historical_provenance'):
-        table.add_row('Historical N[X]', f"[yellow]{info['historical_provenance']}[/yellow]")
+        table.add_row('Historical N[X]', f'[yellow]{info["historical_provenance"]}[/yellow]')
     if info.get('source_confidences'):
         conf_pairs = ', '.join(f'{k}={v:.3f}' for k, v in sorted(info['source_confidences'].items()))
         table.add_row('Source Confidences', conf_pairs)
@@ -1777,7 +1770,7 @@ def _render_provenance_panel(info: dict) -> Panel:
     justifications = info.get('jtms_justifications') or []
     if justifications:
         j_lines = [
-            f"{j.get('assertion_id')}: IN={j.get('in_list', [])} OUT={j.get('out_list', [])} ({j.get('status', 'IN')})"
+            f'{j.get("assertion_id")}: IN={j.get("in_list", [])} OUT={j.get("out_list", [])} ({j.get("status", "IN")})'
             for j in justifications
         ]
         table.add_row('JTMS Justifications', '\n'.join(j_lines))
@@ -1785,13 +1778,13 @@ def _render_provenance_panel(info: dict) -> Panel:
     if info.get('related_dilemmas'):
         table.add_row('Related Dilemmas', ', '.join(info['related_dilemmas']))
     if info.get('incoming_relations'):
-        inc = ', '.join(f"{r['source']} -[{r['type']}]->" for r in info['incoming_relations'])
+        inc = ', '.join(f'{r["source"]} -[{r["type"]}]->' for r in info['incoming_relations'])
         table.add_row('Incoming', inc)
     if info.get('outgoing_relations'):
-        out = ', '.join(f"-[{r['type']}]-> {r['target']}" for r in info['outgoing_relations'])
+        out = ', '.join(f'-[{r["type"]}]-> {r["target"]}' for r in info['outgoing_relations'])
         table.add_row('Outgoing', out)
 
-    return Panel(table, title=f"[bold]Provenance Inspection: {info['node_id']}[/bold]", border_style='cyan')
+    return Panel(table, title=f'[bold]Provenance Inspection: {info["node_id"]}[/bold]', border_style='cyan')
 
 
 def inspect_provenance_cmd(

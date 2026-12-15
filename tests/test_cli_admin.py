@@ -1136,6 +1136,3 @@ def test_admin_persona_introspection_inspect_configure_and_reset(mock_workspace)
     assert reset_cfg.strategy == IntrospectionStrategy.ASSEMBLY
     assert reset_cfg.stages == []
     assert reset_cfg.prompt is None
-
-
-

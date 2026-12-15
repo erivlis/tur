@@ -644,12 +644,8 @@ def test_meditation_sync_e2e_via_tired_logic(consensus_workspace):
 def test_run_meditation_sync_with_memory_list_payloads(consensus_workspace):
     """Verify staged memory list payloads merge identical content under deterministic content-hash node IDs."""
     _, persona_dir, _ = consensus_workspace
-    mem_a = json.dumps(
-        {'memories': [{'type': 'fact', 'content': 'Merkle seals protect L1 files', 'confidence': 0.8}]}
-    )
-    mem_b = json.dumps(
-        {'memories': [{'type': 'fact', 'content': 'Merkle seals protect L1 files', 'confidence': 0.6}]}
-    )
+    mem_a = json.dumps({'memories': [{'type': 'fact', 'content': 'Merkle seals protect L1 files', 'confidence': 0.8}]})
+    mem_b = json.dumps({'memories': [{'type': 'fact', 'content': 'Merkle seals protect L1 files', 'confidence': 0.6}]})
 
     graph, report = run_meditation_sync(persona_dir, [('agent_1', mem_a), ('agent_2', mem_b)])
     assert report.manifestations == ['agent_1', 'agent_2']
@@ -817,3 +813,81 @@ def test_cli_and_mcp_tired_with_staged_payload(consensus_workspace, monkeypatch:
     info = mcp_server.inspect_provenance('sync-node')
     assert info['provenance'] == 'cli_agent ⊕ mcp_agent'
     assert info['confidence'] == pytest.approx(0.9, abs=1e-6)
+
+
+def test_semilattice_join_commutative_on_embeddings_and_justifications():
+    """F-14: semilattice_join is commutative for equal embedding_model vectors and justification content."""
+    g_a = nx.DiGraph()
+    g_a.add_node(
+        'concept-x',
+        type='Fact',
+        content='Shared concept',
+        status='active',
+        confidence=0.8,
+        embedding_model='bge-small',
+        embedding_vector=[0.9, 0.1],
+        jtms_justifications=[
+            {
+                'assertion_id': 'concept-x',
+                'context': 'agent_a',
+                'in_list': ['p1'],
+                'out_list': ['p2'],
+                'status': 'CONDITIONED',
+                'content': 'Branch text alpha',
+            }
+        ],
+    )
+
+    g_b = nx.DiGraph()
+    g_b.add_node(
+        'concept-x',
+        type='Fact',
+        content='Shared concept',
+        status='active',
+        confidence=0.8,
+        embedding_model='bge-small',
+        embedding_vector=[0.2, 0.8],
+        jtms_justifications=[
+            {
+                'assertion_id': 'concept-x',
+                'context': 'agent_a',
+                'in_list': ['p1'],
+                'out_list': ['p2'],
+                'status': 'CONDITIONED',
+                'content': 'Branch text beta',
+            }
+        ],
+    )
+
+    ab = semilattice_join(g_a, g_b)
+    ba = semilattice_join(g_b, g_a)
+
+    assert ab.nodes['concept-x']['embedding_vector'] == ba.nodes['concept-x']['embedding_vector']
+    assert ab.nodes['concept-x']['embedding_vector'] == [0.2, 0.8]
+    assert ab.nodes['concept-x']['jtms_justifications'] == ba.nodes['concept-x']['jtms_justifications']
+    assert len(ab.nodes['concept-x']['jtms_justifications']) == 2
+
+
+def test_enforce_apophatic_boundaries_order_independent():
+    """F-14: Refutation chains produce identical annihilation regardless of node/edge naming order."""
+    # Chain: root --refutes--> mid --refutes--> leaf (compare two relabelings that reverse sorted edge order)
+    g1 = nx.DiGraph()
+    g1.add_node('a-root', type='Fact', content='Root', status='active', confidence=1.0, provenance={'a': 1})
+    g1.add_node('b-mid', type='Fact', content='Mid', status='active', confidence=1.0, provenance={'b': 1})
+    g1.add_node('c-leaf', type='Fact', content='Leaf', status='active', confidence=1.0, provenance={'c': 1})
+    g1.add_edge('a-root', 'b-mid', type='refutes')
+    g1.add_edge('b-mid', 'c-leaf', type='refutes')
+
+    g2 = nx.DiGraph()
+    g2.add_node('z-root', type='Fact', content='Root', status='active', confidence=1.0, provenance={'a': 1})
+    g2.add_node('b-mid', type='Fact', content='Mid', status='active', confidence=1.0, provenance={'b': 1})
+    g2.add_node('a-leaf', type='Fact', content='Leaf', status='active', confidence=1.0, provenance={'c': 1})
+    g2.add_edge('z-root', 'b-mid', type='refutes')
+    g2.add_edge('b-mid', 'a-leaf', type='refutes')
+
+    _, ann1 = enforce_apophatic_boundaries(g1)
+    _, ann2 = enforce_apophatic_boundaries(g2)
+
+    assert set(ann1) == {'b-mid', 'c-leaf'}
+    assert set(ann2) == {'b-mid', 'a-leaf'}
+    assert g1.nodes['c-leaf']['status'] == g2.nodes['a-leaf']['status'] == 'refuted'

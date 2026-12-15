@@ -350,7 +350,7 @@ class JustifiedAssertion(BaseModel):
         """Return True iff every IN premise is active and no OUT premise is active."""
         return all(p in active_premises for p in self.in_list) and all(p not in active_premises for p in self.out_list)
 
-    def canonical_key(self) -> tuple[str, str, tuple[str, ...], tuple[str, ...], str, str]:
+    def canonical_key(self) -> tuple[str, str, tuple[str, ...], tuple[str, ...], str, str, str]:
         """Return a deterministic sort and deduplication key."""
         return (
             self.assertion_id,
@@ -358,6 +358,7 @@ class JustifiedAssertion(BaseModel):
             tuple(sorted(self.in_list)),
             tuple(sorted(self.out_list)),
             self.status,
+            self.content or '',
             self.edge_type or '',
         )
 
@@ -657,14 +658,21 @@ def _merge_node_attrs(data_a: dict[str, Any], data_b: dict[str, Any]) -> dict[st
         merged['jtms_dilemma'] = True
 
     if na.get('embedding_model') or nb.get('embedding_model'):
-        # Choose deterministically by lexicographic model name
+        # Choose deterministically by lexicographic model name and vector tuple (commutative & associative)
         models = sorted(m for m in (na.get('embedding_model'), nb.get('embedding_model')) if m)
         chosen_model = models[0]
         merged['embedding_model'] = chosen_model
-        if na.get('embedding_model') == chosen_model and na.get('embedding_vector'):
-            merged['embedding_vector'] = list(na['embedding_vector'])
-        elif nb.get('embedding_vector'):
-            merged['embedding_vector'] = list(nb['embedding_vector'])
+        matching_vectors = [
+            tuple(float(x) for x in d['embedding_vector'])
+            for d in (na, nb)
+            if d.get('embedding_model') == chosen_model and d.get('embedding_vector')
+        ]
+        fallback_vectors = [
+            tuple(float(x) for x in d['embedding_vector']) for d in (na, nb) if d.get('embedding_vector')
+        ]
+        candidates = matching_vectors or fallback_vectors
+        if candidates:
+            merged['embedding_vector'] = list(min(candidates))
 
     return merged
 
@@ -714,9 +722,7 @@ def is_apophatic_node(graph: nx.DiGraph, node_id: str) -> bool:
     decay_rate = data.get('decay_rate')
     if decay_rate is not None and math.isclose(float(decay_rate), 0.0, abs_tol=1e-12):
         return True
-    return any(
-        graph.edges[node_id, succ].get('type') == EdgeType.REFUTES.value for succ in graph.successors(node_id)
-    )
+    return any(graph.edges[node_id, succ].get('type') == EdgeType.REFUTES.value for succ in graph.successors(node_id))
 
 
 def _cascade_zero_annihilator(graph: nx.DiGraph, root_id: str, now_iso: str) -> list[str]:
@@ -832,34 +838,36 @@ def enforce_apophatic_boundaries(graph: nx.DiGraph) -> tuple[list[str], list[str
     now_iso = datetime.now(UTC).isoformat()
     annihilated: set[str] = set()
 
-    # Apply absorbing zero for explicit refutes / refuted_by edges from active non-zero sources
+    # Snapshot active nodes before mutating so refutation evaluation is independent of edge iteration order
+    initially_active = {node_id for node_id in graph.nodes if graph.nodes[node_id].get('status') == 'active'}
+    direct_targets: set[str] = set()
     for u, v in sorted(graph.edges):
         edge_data = graph.edges[u, v]
         if edge_data.get('conflict'):
             # Conflicting edge branches are held in Doyle JTMS containment, not annihilated
             continue
         etype = edge_data.get('type')
-        target_to_annihilate: str | None = None
-        if etype == EdgeType.REFUTES.value and graph.nodes[u].get('status') == 'active':
-            target_to_annihilate = v
-        elif etype == EdgeType.REFUTED_BY.value and graph.nodes[v].get('status') == 'active':
-            target_to_annihilate = u
+        if etype == EdgeType.REFUTES.value and u in initially_active and graph.has_node(v):
+            direct_targets.add(v)
+        elif etype == EdgeType.REFUTED_BY.value and v in initially_active and graph.has_node(u):
+            direct_targets.add(u)
 
-        if target_to_annihilate and graph.has_node(target_to_annihilate):
-            t_data = graph.nodes[target_to_annihilate]
-            if t_data.get('status') != 'refuted' or not ProvenancePolynomial.coerce(t_data.get('provenance')).is_zero():
-                prev_prov = ProvenancePolynomial.coerce(t_data.get('provenance'))
-                prev_hist = ProvenancePolynomial.coerce(t_data.get('historical_provenance'))
-                preserved = prev_hist.join(prev_prov)
-                if not preserved.is_zero():
-                    t_data['historical_provenance'] = preserved.to_dict()
-                t_data['provenance'] = prev_prov.annihilate().to_dict()
-                t_data['annihilated'] = True
-                t_data['confidence'] = 0.0
-                t_data['status'] = 'refuted'
-                t_data['updated_at'] = now_iso
-                annihilated.add(target_to_annihilate)
-            annihilated.update(_cascade_zero_annihilator(graph, target_to_annihilate, now_iso))
+    # Apply absorbing zero for all direct refutation targets and cascade deterministically
+    for target_to_annihilate in sorted(direct_targets):
+        t_data = graph.nodes[target_to_annihilate]
+        if t_data.get('status') != 'refuted' or not ProvenancePolynomial.coerce(t_data.get('provenance')).is_zero():
+            prev_prov = ProvenancePolynomial.coerce(t_data.get('provenance'))
+            prev_hist = ProvenancePolynomial.coerce(t_data.get('historical_provenance'))
+            preserved = prev_hist.join(prev_prov)
+            if not preserved.is_zero():
+                t_data['historical_provenance'] = preserved.to_dict()
+            t_data['provenance'] = prev_prov.annihilate().to_dict()
+            t_data['annihilated'] = True
+            t_data['confidence'] = 0.0
+            t_data['status'] = 'refuted'
+            t_data['updated_at'] = now_iso
+            annihilated.add(target_to_annihilate)
+        annihilated.update(_cascade_zero_annihilator(graph, target_to_annihilate, now_iso))
 
     protected: list[str] = []
     for node_id in sorted(graph.nodes):
@@ -936,7 +944,7 @@ def _contain_edge_conflicts(graph: nx.DiGraph, now_iso: str) -> tuple[list[str],
             branch['out_list'] = out_list
             branch['status'] = 'CONDITIONED'
             ctx_label = ', '.join(in_list) if in_list else 'unknown'
-            branch_summaries.append(f"{branch['type']} [IN: {ctx_label}]")
+            branch_summaries.append(f'{branch["type"]} [IN: {ctx_label}]')
             branch_justifications.append(
                 JustifiedAssertion(
                     assertion_id=f'{u}->{v}:{branch["type"]}',
@@ -1086,8 +1094,8 @@ def apply_jtms_containment(graph: nx.DiGraph) -> tuple[nx.DiGraph, list[str], in
         combined_prov = prov_u.join(prov_v)
         dilemma_content = (
             f'Awaiting Empirical Resolution ({reason}): '
-            f"Branch A [{', '.join(vars_u)}]: \"{data_u.get('content', u)}\" vs "
-            f"Branch B [{', '.join(vars_v)}]: \"{data_v.get('content', v)}\""
+            f'Branch A [{", ".join(vars_u)}]: "{data_u.get("content", u)}" vs '
+            f'Branch B [{", ".join(vars_v)}]: "{data_v.get("content", v)}"'
         )
         dilemma_attrs = _normalize_node_attrs(
             {

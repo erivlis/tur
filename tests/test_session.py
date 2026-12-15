@@ -779,6 +779,3 @@ def test_tired_logic_preserves_staged_memories_on_consolidation_failure(mock_ses
 
     assert staged_count == 1
     assert sleep_events == 0
-
-
-

@@ -1145,9 +1145,9 @@ def get_signals_since(
         raise ValueError(f"Invalid agent ID: '{agent_id}'")
 
     if since_sequence < 0:
-        raise ValueError(f"since_sequence must be non-negative, got {since_sequence}")
+        raise ValueError(f'since_sequence must be non-negative, got {since_sequence}')
     if limit < 1 or limit > 500:
-        raise ValueError(f"limit must be between 1 and 500, got {limit}")
+        raise ValueError(f'limit must be between 1 and 500, got {limit}')
 
     if not session_db_exists(session_id):
         return []

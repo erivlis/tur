@@ -133,9 +133,7 @@ class SignalDeliveryState:
         self._sampling_depth: dict[tuple[str, str], int] = {}
 
     # --- Subscriber management ---
-    def register_subscriber(
-        self, session_id: str, agent_id: str, server_session: _SignalServerSession
-    ) -> None:
+    def register_subscriber(self, session_id: str, agent_id: str, server_session: _SignalServerSession) -> None:
         """Register a live MCP session so the watcher can push notifications to it."""
         self._subscribers.setdefault(session_id, {})[agent_id] = server_session
         self._subscriber_last_seen[(session_id, agent_id)] = time.monotonic()
@@ -186,11 +184,7 @@ class SignalDeliveryState:
         if idle_ttl_seconds is not None:
             now = time.monotonic()
             cutoff = now - idle_ttl_seconds
-            idle_keys = [
-                key
-                for key, last_seen in list(self._subscriber_last_seen.items())
-                if last_seen < cutoff
-            ]
+            idle_keys = [key for key, last_seen in list(self._subscriber_last_seen.items()) if last_seen < cutoff]
             for session_id, agent_id in idle_keys:
                 self.unregister_subscriber(session_id, agent_id)
 
@@ -290,7 +284,7 @@ async def _dispatch_tier2_sampling(
     lines = [f'Incoming Urgent Signal (session {session_id})']
     for sig in urgent_signals[:5]:
         lines.append(
-            f"- [{sig.get('type')}] {sig.get('sender')} -> {sig.get('recipient')}: {str(sig.get('content', ''))[:120]}"
+            f'- [{sig.get("type")}] {sig.get("sender")} -> {sig.get("recipient")}: {str(sig.get("content", ""))[:120]}'
         )
     lines.append('\nAcknowledge these signals with ack_messages to clear the alert.')
 

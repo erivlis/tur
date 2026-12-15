@@ -236,12 +236,27 @@ def apply_budgeted_wake(
             ppr_val = float(ppr_scores.get(nid, 0.0))
 
             prov_str = _format_provenance_filter(node.get('provenance'))
-            rendered_node = (
+            rendered_lines = [
                 f'* **{nid}** ({ntype}):\n  {content}'
                 + (' [PINNED]' if pinned else '')
                 + (' [CONDITIONED]' if node.get('status') == 'conditioned' else '')
                 + (f' [Provenance: {prov_str}]' if prov_str else '')
-            )
+            ]
+            if is_dilemma:
+                rendered_lines.append(
+                    '> **JTMS Dilemma (Awaiting Empirical Resolution):** '
+                    'Resolve this conflict with an empirical test vector before asserting a single branch.'
+                )
+                justifications = node.get('jtms_justifications') or []
+                if isinstance(justifications, list):
+                    for j in justifications:
+                        if isinstance(j, dict):
+                            in_str = ', '.join(str(x) for x in (j.get('in_list') or [])) or 'none'
+                            out_str = ', '.join(str(x) for x in (j.get('out_list') or [])) or 'none'
+                            rendered_lines.append(
+                                f'>   - Branch `{j.get("assertion_id", "")}` (IN: {in_str} | OUT: {out_str})'
+                            )
+            rendered_node = '\n'.join(rendered_lines)
             w = tokenizer(rendered_node)
             node_weights.append(w)
 
@@ -267,7 +282,7 @@ def apply_budgeted_wake(
         link_weights: list[int] = []
         link_values: list[float] = []
         for link in candidate_links:
-            rendered_link = f"* {link['source']} --[{link.get('type', 'links')}]--> {link['target']}"
+            rendered_link = f'* {link["source"]} --[{link.get("type", "links")}]--> {link["target"]}'
             link_weights.append(tokenizer(rendered_link))
             edge_type = str(link.get('type', 'links')).lower()
             link_values.append(SEMANTIC_EDGE_WEIGHTS.get(edge_type, 1.0))
@@ -294,17 +309,17 @@ def apply_budgeted_wake(
         mem_values: list[float] = []
 
         for m in raw_memories:
-            rendered_mem = (f"* {m.timestamp.strftime('%Y-%m-%d')}"
-                            f" [{m.type.value.upper()} / {m.scope.value.upper()}]:"
-                            f" {m.content} (Tags: {', '.join(m.tags)})")
+            rendered_mem = (
+                f'* {m.timestamp.strftime("%Y-%m-%d")}'
+                f' [{m.type.value.upper()} / {m.scope.value.upper()}]:'
+                f' {m.content} (Tags: {", ".join(m.tags)})'
+            )
             w = tokenizer(rendered_mem)
             mem_weights.append(w)
 
             conf = float(m.confidence) if hasattr(m, 'confidence') else 1.0
             days_old = (
-                max(0.0, (datetime.now() - m.timestamp).total_seconds() / 86400.0)
-                if hasattr(m, 'timestamp')
-                else 0.0
+                max(0.0, (datetime.now() - m.timestamp).total_seconds() / 86400.0) if hasattr(m, 'timestamp') else 0.0
             )
             recency = 1.0 / (1.0 + 0.05 * days_old)
             val = conf * recency

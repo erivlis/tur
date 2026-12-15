@@ -49,9 +49,7 @@ SAFE_CLEANUP_PREFIXES: tuple[str, ...] = ('.staging-', '.rollback-')
 RECOVERY_SWAP_PREFIX: str = '.swap-prev-'
 TRANSIENT_PREFIXES: tuple[str, ...] = (*SAFE_CLEANUP_PREFIXES, RECOVERY_SWAP_PREFIX)
 AUTO_COMPRESS_THRESHOLD_BYTES: int = 500 * 1024 * 1024  # 500 MB
-_SNAPSHOT_NAME_RE = re.compile(
-    r'^snapshot-v(?P<ver>\d+)-(?P<ts>\d{8}_\d{6})(?:_[0-9a-f]+)?(?P<ext>\.tar(?:\.gz)?)$'
-)
+_SNAPSHOT_NAME_RE = re.compile(r'^snapshot-v(?P<ver>\d+)-(?P<ts>\d{8}_\d{6})(?:_[0-9a-f]+)?(?P<ext>\.tar(?:\.gz)?)$')
 
 
 class MigrationValidationError(RuntimeError):
@@ -683,9 +681,7 @@ def safe_extract_tar(tar: tarfile.TarFile, dest_dir: Path) -> None:
     safe_members: list[tarfile.TarInfo] = []
     for member in tar.getmembers():
         if not (member.isfile() or member.isdir()):
-            raise PermissionError(
-                f"Archive contains a symlink or hardlink (disallowed entry): '{member.name}'"
-            )
+            raise PermissionError(f"Archive contains a symlink or hardlink (disallowed entry): '{member.name}'")
         raw_name = member.name
         win_path = PureWindowsPath(raw_name)
         posix_path = PurePosixPath(raw_name.replace('\\', '/'))

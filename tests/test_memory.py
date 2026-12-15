@@ -2,6 +2,7 @@ import os
 import stat
 from datetime import datetime
 from pathlib import Path
+from typing import Any, cast
 
 import pytest
 import yaml
@@ -34,6 +35,8 @@ def test_memory_manager_init_and_dirs(temp_home_and_base):
     assert manager.global_dir == fake_home / '.tur' / 'personas' / local_base.name / 'memories' / 'active'
     assert manager.global_archive_dir == manager.global_dir.parent / 'archive'
 
+    assert manager.local_dir is not None
+    assert manager.local_archive_dir is not None
     assert manager.local_dir.exists()
     assert manager.local_archive_dir.exists()
     assert manager.global_dir.exists()
@@ -212,6 +215,7 @@ def test_load_corrupted_file(temp_home_and_base):
     _fake_home, local_base = temp_home_and_base
     manager = MemoryManager(base_dir=local_base)
 
+    assert manager.local_dir is not None
     corrupt_file = manager.local_dir / '20260529_000000_insight_badhash.yaml'
     with open(corrupt_file, 'w', encoding='utf-8') as f:
         f.write('corrupted: yaml: content: {')
@@ -240,6 +244,7 @@ def test_save_exception_cleanup(temp_home_and_base, monkeypatch):
         manager.save(mem)
 
     # Check that no temporary files remain in target directory
+    assert manager.local_dir is not None
     temp_files = list(manager.local_dir.glob('*.tmp.*'))
     assert len(temp_files) == 0
 
@@ -259,6 +264,7 @@ def test_load_legacy_with_status(temp_home_and_base):
         'status: active\n'
     )
 
+    assert manager.local_dir is not None
     legacy_file = manager.local_dir / '20260529_120000_fact_legacy-id-123.yaml'
     with open(legacy_file, 'w', encoding='utf-8') as f:
         f.write(legacy_content)
@@ -276,6 +282,7 @@ def test_load_all_skips_directories(temp_home_and_base):
     manager = MemoryManager(base_dir=local_base)
 
     # Create a subdirectory inside local_dir ending in .yaml to trigger the loop but fail is_file()
+    assert manager.local_dir is not None
     nested_dir = manager.local_dir / 'not_a_file.yaml'
     nested_dir.mkdir()
 
@@ -323,7 +330,7 @@ def test_memory_manager_invalid_scope(temp_home_and_base):
 
     # We raise ValueError on invalid scope
     with pytest.raises(ValueError) as exc:
-        manager._get_target_dirs('unsupported-scope')
+        manager._get_target_dirs(cast(Any, 'unsupported-scope'))
     assert 'Unsupported MemoryScope' in str(exc.value)
 
 

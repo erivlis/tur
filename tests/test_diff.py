@@ -86,6 +86,7 @@ def test_compute_memory_diff_superseded(sample_memories):
     superseded_deltas = [d for d in deltas if d.status == DeltaStatus.SUPERSEDED]
     assert len(superseded_deltas) == 1
     assert superseded_deltas[0].memory.id == 'mem-2-new'
+    assert superseded_deltas[0].previous_memory is not None
     assert superseded_deltas[0].previous_memory.id == 'mem-2'
 
 
@@ -150,6 +151,7 @@ def test_compute_memory_diff_modified(sample_memories):
     assert len(deltas) == 1
     assert deltas[0].status == DeltaStatus.MODIFIED
     assert deltas[0].memory.id == 'mem-1'
+    assert deltas[0].previous_memory is not None
     assert deltas[0].previous_memory.content == m1.content
 
 

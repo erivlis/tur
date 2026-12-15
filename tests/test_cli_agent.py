@@ -1254,5 +1254,3 @@ def test_agent_learn_json_supports_added_memories(mock_workspace):
     res = runner.invoke(agent_app, ['learn', '--json', payload])
     assert res.exit_code == 0
     assert 'Committed 1 memories' in res.stdout
-
-

@@ -767,9 +767,7 @@ def test_rollback_rejects_corrupted_snapshot_and_preserves_active_store(
     assert errors == []
 
 
-def test_atomic_swap_reverse_rollback_and_custom_in_store_backup_dir(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-):
+def test_atomic_swap_reverse_rollback_and_custom_in_store_backup_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     from tur.migrations.runner import _atomic_swap_store
 
     store_dir, _pid = _build_synthetic_v1_store(tmp_path, monkeypatch, num_memories=2, num_concepts=1)
@@ -1073,5 +1071,3 @@ def test_stage4_fingerprint_detects_embedding_and_ancillary_loss(tmp_path: Path,
     after = _collect_semantic_fingerprint(store_dir)
     diffs = _compare_semantic_fingerprints(before, after)
     assert any('Ancillary state' in d for d in diffs)
-
-

@@ -108,5 +108,4 @@ def require_human(func: F) -> F:
             raise typer.Exit(code=1)
         return func(*args, **kwargs)
 
-
     return cast(F, wrapper)

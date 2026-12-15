@@ -630,12 +630,14 @@ async def test_mcp_sleep_streaming_telemetry(mock_mcp_env, monkeypatch):
     """Verify sleep MCP tool emits progressive streaming telemetry via FastMCP Context."""
     monkeypatch.setattr(mcp_server, 'perform_sleep_dreaming', lambda **kwargs: 2)
 
+    from typing import Any, cast
+
     mock_ctx = MockFastMCPContext()
     res = await mcp_server.sleep(
         log_content='Chat history',
         note='Finishing epic',
         session_id='sess-telemetry',
-        ctx=mock_ctx,
+        ctx=cast(Any, mock_ctx),
     )
 
     assert 'Dreams consolidated. 2 new memories formed' in res
@@ -666,8 +668,10 @@ async def test_mcp_introspect_streaming_telemetry(mock_mcp_env, monkeypatch):
 
     monkeypatch.setattr(introspection, 'run_introspection', mock_run_intro)
 
+    from typing import Any, cast
+
     mock_ctx = MockFastMCPContext()
-    res = await mcp_server.introspect(bootstrap=False, ctx=mock_ctx)
+    res = await mcp_server.introspect(bootstrap=False, ctx=cast(Any, mock_ctx))
 
     assert 'Introspection complete (strategy: assembly)' in res
     assert len(mock_ctx.progress_calls) == 3
@@ -877,6 +881,3 @@ async def test_mcp_introspect_offloads_to_thread_delegation_and_commit_payload(m
     monkeypatch.setattr(introspection, 'run_introspection', raise_delegation)
     res_del = await mcp_server.introspect()
     assert res_del == '# TUR DELEGATION: Introspect'
-
-
-

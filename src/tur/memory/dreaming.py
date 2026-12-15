@@ -215,11 +215,11 @@ def _commit_dreaming_payloads(
         )
         count += res['added'] + res['staged_core']
         if res['superseded']:
-            console.print(f"  [yellow]~ Superseded {res['superseded']} memories[/yellow]")
+            console.print(f'  [yellow]~ Superseded {res["superseded"]} memories[/yellow]')
         if res['refuted']:
-            console.print(f"  [red]- Refuted {res['refuted']} memories[/red]")
+            console.print(f'  [red]- Refuted {res["refuted"]} memories[/red]')
         if res['staged_core']:
-            console.print(f"  [cyan]* Staged {res['staged_core']} core memories[/cyan]")
+            console.print(f'  [cyan]* Staged {res["staged_core"]} core memories[/cyan]')
 
     for memory in validated_legacy:
         memory_manager.save(memory)
@@ -388,7 +388,6 @@ def perform_sleep_dreaming(
             rotate_session_archive(persona_dir)
 
     return count
-
 
 
 def stage_sleep_dreaming(

@@ -1034,5 +1034,3 @@ def test_save_l2_graph_to_okf_containment_and_atomic_preservation(temp_workspace
     with pytest.raises(OSError, match='Simulated disk full'):
         save_l2_graph_to_okf(updated, persona_dir)
     assert safe_path.exists()
-
-

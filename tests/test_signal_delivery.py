@@ -84,17 +84,14 @@ def _start_agents(session_id):
 # get_signals_since
 # ---------------------------------------------------------------------------
 
+
 def test_get_signals_since_returns_new_signals(signal_workspace):
     _tmp_path, _ = signal_workspace
     session_id = 'sess_since_a'
     _start_agents(session_id)
 
-    sig_1 = session.signal_logic(
-        session_id, sender='agent_A', recipient='agent_B', content='one', type_='inform'
-    )
-    sig_2 = session.signal_logic(
-        session_id, sender='agent_A', recipient='agent_B', content='two', type_='inform'
-    )
+    sig_1 = session.signal_logic(session_id, sender='agent_A', recipient='agent_B', content='one', type_='inform')
+    sig_2 = session.signal_logic(session_id, sender='agent_A', recipient='agent_B', content='two', type_='inform')
 
     conn = session.get_db_connection(session_id)
     cursor = conn.cursor()
@@ -123,12 +120,8 @@ def test_get_signals_since_scoped_by_agent_and_unread(signal_workspace):
     session_id = 'sess_since_b'
     _start_agents(session_id)
 
-    session.signal_logic(
-        session_id, sender='agent_A', recipient='agent_B', content='for B', type_='inform'
-    )
-    session.signal_logic(
-        session_id, sender='agent_B', recipient='agent_A', content='for A', type_='inform'
-    )
+    session.signal_logic(session_id, sender='agent_A', recipient='agent_B', content='for B', type_='inform')
+    session.signal_logic(session_id, sender='agent_B', recipient='agent_A', content='for A', type_='inform')
 
     # agent_B sees only the signal addressed to it
     b_sigs = session.get_signals_since(session_id, 'agent_B', since_sequence=0)
@@ -149,6 +142,7 @@ def test_get_signals_since_scoped_by_agent_and_unread(signal_workspace):
 # Tier 2 rate limiter
 # ---------------------------------------------------------------------------
 
+
 def test_sampling_rate_allowed_limit():
     _reset_signal_state()
     assert mcp_server.signal_delivery_state.sampling_rate_allowed('sess_rl') is True
@@ -162,6 +156,7 @@ def test_sampling_rate_allowed_limit():
 # ---------------------------------------------------------------------------
 # Capability negotiation
 # ---------------------------------------------------------------------------
+
 
 def _make_server_session(sampling=None):
     """Build a live-signature ServerSession double matching MCP SDK v2."""
@@ -314,6 +309,7 @@ async def test_dispatch_tier2_blocked_without_sampling_capability():
 # Subscriber registry
 # ---------------------------------------------------------------------------
 
+
 def test_register_and_unregister_subscriber():
     _reset_signal_state()
     fake_session = MagicMock()
@@ -328,13 +324,12 @@ def test_register_and_unregister_subscriber():
 # Tier 1 resource
 # ---------------------------------------------------------------------------
 
+
 def test_read_signals_resource_returns_json(signal_workspace):
     _tmp_path, _ = signal_workspace
     session_id = 'sess_res'
     _start_agents(session_id)
-    session.signal_logic(
-        session_id, sender='agent_A', recipient='agent_B', content='resource signal', type_='inform'
-    )
+    session.signal_logic(session_id, sender='agent_A', recipient='agent_B', content='resource signal', type_='inform')
 
     payload = mcp_server.read_signals_resource(session_id)
     data = json.loads(payload)
@@ -347,6 +342,7 @@ def test_read_signals_resource_returns_json(signal_workspace):
 # ---------------------------------------------------------------------------
 # Watcher single iteration
 # ---------------------------------------------------------------------------
+
 
 @pytest.mark.asyncio
 async def test_watcher_emits_resource_notification(monkeypatch, caplog):
@@ -504,9 +500,7 @@ async def test_watcher_integration_real_db(signal_workspace, caplog):
     _start_agents(session_id)
 
     # Insert a real signal into the SQLite DB
-    session.signal_logic(
-        session_id, sender='agent_A', recipient='agent_B', content='integration ping', type_='urgent'
-    )
+    session.signal_logic(session_id, sender='agent_A', recipient='agent_B', content='integration ping', type_='urgent')
 
     # Register an autospecced subscriber for agent_B with sampling capability
     fake_session = _make_server_session(sampling=SamplingCapability())

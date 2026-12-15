@@ -43,7 +43,7 @@ def apply_forge_output(
         tuple[str, str]: (persona_id_str, persona_name)
     """
     base_dir = base_dir or resolve_personas_base_dir()
-    personas_dir = base_dir / "personas"
+    personas_dir = base_dir / 'personas'
     index_path = base_dir / PERSONAS_FILENAME
     personas_dir.mkdir(parents=True, exist_ok=True)
 
@@ -66,35 +66,36 @@ def apply_forge_output(
 
     if not principles:
         principles = [
-            Principle(name="Symmetry", avatar=None, role="Guardian of Invariance", weight=1.5),
-            Principle(name="Safety", avatar=None, role="Containment Protocol", weight=2.0),
+            Principle(name='Symmetry', avatar=None, role='Guardian of Invariance', weight=1.5),
+            Principle(name='Safety', avatar=None, role='Containment Protocol', weight=2.0),
         ]
 
+    persona_metadata = {'description': output.description} if output.description else {}
     persona_obj = Persona(
         name=output.name,
         aleph=output.aleph,
         principles=principles,
         version=output.version,
         model=output.model,
-        description=output.description,
+        metadata=persona_metadata,
     )
 
     # Save CONSTITUTION.md
     if output.constitution_content.strip():
-        constitution_file = persona_folder / "CONSTITUTION.md"
-        constitution_file.write_text(output.constitution_content.strip() + "\n", encoding="utf-8")
+        constitution_file = persona_folder / 'CONSTITUTION.md'
+        constitution_file.write_text(output.constitution_content.strip() + '\n', encoding='utf-8')
     else:
         save_constitution(persona_folder, persona_obj)
 
     # Save persona.yaml (backwards compatibility)
-    persona_yaml_file = persona_folder / "persona.yaml"
-    with open(persona_yaml_file, "w", encoding="utf-8") as f:
-        yaml.dump(persona_obj.model_dump(mode="json"), f, sort_keys=False)
+    persona_yaml_file = persona_folder / 'persona.yaml'
+    with open(persona_yaml_file, 'w', encoding='utf-8') as f:
+        yaml.dump(persona_obj.model_dump(mode='json'), f, sort_keys=False)
 
     # Register in personas.yaml index
     if index_path.exists():
-        with open(index_path, encoding="utf-8") as f:
-            index_data: dict = yaml_safe_load(f) or {"personas": []}
+        with open(index_path, encoding='utf-8') as f:
+            index_data: dict = yaml_safe_load(f) or {'personas': []}
             index = PersonaIndex(**index_data)
     else:
         index = PersonaIndex(personas=[])
@@ -102,14 +103,14 @@ def apply_forge_output(
     entry = PersonaIndexEntry(id=persona_id, name=persona_obj.name, version=persona_obj.version)
     index.personas.append(entry)
 
-    with open(index_path, "w", encoding="utf-8") as f:
-        yaml.dump(index.model_dump(mode="json"), f, sort_keys=False)
+    with open(index_path, 'w', encoding='utf-8') as f:
+        yaml.dump(index.model_dump(mode='json'), f, sort_keys=False)
 
     # Handle AGENTS.md in workspace
     ws = workspace_dir or resolve_workspace_dir() or Path.cwd()
     if output.agents_md_content.strip():
-        agents_file = ws / "AGENTS.md"
-        agents_file.write_text(output.agents_md_content.strip() + "\n", encoding="utf-8")
+        agents_file = ws / 'AGENTS.md'
+        agents_file.write_text(output.agents_md_content.strip() + '\n', encoding='utf-8')
     else:
         with contextlib.suppress(Exception):
             scaffold_workspace(force=False, workspace_dir=ws)
@@ -123,7 +124,7 @@ def apply_forge_output(
             scope=scope,
             content=ax.content,
             confidence=ax.confidence,
-            tags=[*ax.tags, "forge", "axiom"],
+            tags=[*ax.tags, 'forge', 'axiom'],
         )
         manager.save(mem)
 
@@ -150,7 +151,7 @@ def apply_dreaming_output(
 
     persona_dir = get_persona_path(active_id)
     manager = MemoryManager(base_dir=persona_dir)
-    session_links = [MemoryLink(uri=f"tur://session/{session_id}", relation="consolidated_from")] if session_id else []
+    session_links = [MemoryLink(uri=f'tur://session/{session_id}', relation='consolidated_from')] if session_id else []
 
     added_count = 0
     for rec in output.added_memories:
@@ -161,7 +162,7 @@ def apply_dreaming_output(
             scope=m_scope,
             content=rec.content,
             confidence=rec.confidence,
-            tags=list(dict.fromkeys([*rec.tags, "dreaming"])),
+            tags=list(dict.fromkeys([*rec.tags, 'dreaming'])),
             links=list(session_links),
             source_session=session_id,
         )
@@ -188,9 +189,9 @@ def apply_dreaming_output(
         mem = Memory(
             type=MemoryType.CORE,
             scope=scope,
-            status="pending_approval",
+            status='pending_approval',
             content=stage.content,
-            tags=list(dict.fromkeys(["staged_core", stage.type, *([stage.principle] if stage.principle else [])])),
+            tags=list(dict.fromkeys(['staged_core', stage.type, *([stage.principle] if stage.principle else [])])),
             links=list(session_links),
             source_session=session_id,
         )
@@ -200,10 +201,10 @@ def apply_dreaming_output(
         staged_core_count += 1
 
     return {
-        "added": added_count,
-        "superseded": superseded_count,
-        "refuted": refuted_count,
-        "staged_core": staged_core_count,
+        'added': added_count,
+        'superseded': superseded_count,
+        'refuted': refuted_count,
+        'staged_core': staged_core_count,
     }
 
 
@@ -220,12 +221,12 @@ def format_contract_delegation(
     conforming to the target contract's output schema.
     """
     contract = get_contract(contract_name)
-    title = title or f"{contract.name.capitalize()} Cognitive Delegation"
+    title = title or f'{contract.name.capitalize()} Cognitive Delegation'
     task_instructions = task_instructions or (
         f"Execute cognitive operation for contract '{contract.name}': {contract.description}"
     )
 
-    if hasattr(input_payload, "model_dump_json"):
+    if hasattr(input_payload, 'model_dump_json'):
         input_json = input_payload.model_dump_json(indent=2)
     elif isinstance(input_payload, (dict, list)):
         input_json = json.dumps(input_payload, indent=2, default=str)
@@ -233,7 +234,7 @@ def format_contract_delegation(
         input_json = str(input_payload)
 
     input_sections = [
-        ("Input Context", input_json),
+        ('Input Context', input_json),
     ]
 
     return format_delegation_prompt(
@@ -255,7 +256,7 @@ def execute_external_skill_command(
     Executes a configured external shell command or CLI plugin for a cognitive skill.
     Pipes input JSON to stdin and returns stdout.
     """
-    if hasattr(input_payload, "model_dump_json"):
+    if hasattr(input_payload, 'model_dump_json'):
         input_json = input_payload.model_dump_json()
     elif isinstance(input_payload, (dict, list)):
         input_json = json.dumps(input_payload, default=str)

@@ -125,7 +125,7 @@ def test_persona_model_frozen():
 
     # Try modifying frozen model
     with pytest.raises(ValidationError):
-        persona.name = 'New Ariel'
+        setattr(persona, 'name', 'New Ariel')
 
 
 def test_session_state_model():

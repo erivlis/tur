@@ -24,6 +24,7 @@ from tur.models import Memory, MemoryType, Principle
 # Phi computation tests
 # ---------------------------------------------------------------------------
 
+
 def test_compute_phi_basic():
     phi = compute_phi(corroboration_count=10, refutation_count=2, degree_centrality=0.5)
     # 10 - 2*2 + 0.5*0.5 = 10 - 4 + 0.25 = 6.25
@@ -46,9 +47,7 @@ def test_compute_phi_alpha():
     # 0 - 0 + 0.5 * 10 = 5.0
     assert phi_default == 5.0
 
-    phi_custom = compute_phi(
-        corroboration_count=0, refutation_count=0, degree_centrality=10.0, alpha=2.0
-    )
+    phi_custom = compute_phi(corroboration_count=0, refutation_count=0, degree_centrality=10.0, alpha=2.0)
     # 0 - 0 + 2.0 * 10 = 20.0
     assert phi_custom == 20.0
 
@@ -56,6 +55,7 @@ def test_compute_phi_alpha():
 # ---------------------------------------------------------------------------
 # Threshold constants
 # ---------------------------------------------------------------------------
+
 
 def test_phi_thresholds():
     assert PHI_FACT_TO_INSIGHT == 5.0
@@ -67,6 +67,7 @@ def test_phi_thresholds():
 # ---------------------------------------------------------------------------
 # Level name mapping
 # ---------------------------------------------------------------------------
+
 
 def test_level_name():
     assert level_name(0) == 'Fact / Event'
@@ -80,6 +81,7 @@ def test_level_name():
 # ---------------------------------------------------------------------------
 # Type to level conversion
 # ---------------------------------------------------------------------------
+
 
 def test_type_to_level():
     assert type_to_level(MemoryType.FACT) == 0
@@ -97,6 +99,7 @@ def test_type_to_level():
 # ---------------------------------------------------------------------------
 # evaluate_elevation tests
 # ---------------------------------------------------------------------------
+
 
 def test_evaluate_elevation_fact_to_insight():
     memory = Memory(
@@ -199,6 +202,7 @@ def test_evaluate_elevation_already_principle():
 # promote_memory tests
 # ---------------------------------------------------------------------------
 
+
 def test_promote_memory_fact_to_insight():
     memory = Memory(
         type=MemoryType.FACT,
@@ -273,6 +277,7 @@ def test_promote_memory_demotion_no_op():
 # stage_principle tests
 # ---------------------------------------------------------------------------
 
+
 def test_stage_principle():
     principle = stage_principle(
         memory_id='abc123',
@@ -305,6 +310,7 @@ def test_stage_principle_minimal():
 # ---------------------------------------------------------------------------
 # ElevationResult dataclass
 # ---------------------------------------------------------------------------
+
 
 def test_elevation_result_defaults():
     result = ElevationResult(
@@ -592,4 +598,3 @@ def test_mcp_evolve_principle_force_override(tmp_path, monkeypatch):
     )
     assert 'Principle staged for sovereign ratification' in ok
     assert mm.verify_integrity() == []
-

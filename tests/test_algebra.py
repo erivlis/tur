@@ -10,6 +10,7 @@ from tur.algebra.tensors import ProvenanceTensor
 # ProvenanceTensor tests
 # ---------------------------------------------------------------------------
 
+
 def test_provenance_tensor_add_and_get():
     tensor = ProvenanceTensor()
     tensor.add('alice', 'knows', 'bob', {('x',): 1})
@@ -96,6 +97,7 @@ def test_provenance_tensor_clear():
 # ---------------------------------------------------------------------------
 # CognitiveHomology / betti_from_graph tests
 # ---------------------------------------------------------------------------
+
 
 def test_betti_from_graph_empty():
     g = nx.DiGraph()
@@ -189,6 +191,7 @@ def test_cognitive_homology_force_recompute():
 # ---------------------------------------------------------------------------
 # Integration: metrics with Betti numbers
 # ---------------------------------------------------------------------------
+
 
 def test_metrics_report_has_betti_fields():
     from tur.metrics import MetricsReport
@@ -306,4 +309,3 @@ def test_pyproject_algebrax_only_in_optional_extra():
     assert not any(dep.startswith('mappingtools') for dep in core_deps)
     assert any(dep.startswith('algebrax') for dep in algebra_extra)
     assert any(dep.startswith('mappingtools') for dep in algebra_extra)
-

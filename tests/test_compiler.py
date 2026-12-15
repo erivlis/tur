@@ -186,7 +186,7 @@ def test_compile_persona_budgeted_wake_knowledge_graph():
     # 1. Unbounded compilation: all 6 nodes present
     unbounded_prompt = compile_persona(state, token_budget=None)
     for n in nodes:
-        assert n['id'] in unbounded_prompt
+        assert str(n['id']) in unbounded_prompt
     assert 'Tur Context Manager' not in unbounded_prompt
 
     # 2. Constrained budget: enough for base prompt + top salient nodes, but not all
@@ -282,3 +282,66 @@ def test_compile_persona_custom_tokenizer():
     prompt = compile_persona(state, token_budget=500, tokenizer=my_tokenizer)
     assert len(custom_calls) > 0
     assert 'Ariel' in prompt
+
+
+def test_compile_persona_accounts_for_jtms_dilemma_tokens():
+    """F-15: Token budgeting counts JTMS dilemma banner and branch justification lines."""
+    from tur.compiler import estimate_tokens
+
+    persona = Persona(name='Ariel', aleph='Clarity', principles=[], protocols=[], speech_modulations=[])
+    user = UserProfile(name='Eran', role='Architect', domain_expertise=[], core_values=[])
+
+    dilemma_node = {
+        'id': 'node-dilemma',
+        'type': 'Fact',
+        'content': 'Short claim.',
+        'status': 'conditioned',
+        'confidence': 0.9,
+        'jtms_dilemma': True,
+        'jtms_justifications': [
+            {
+                'assertion_id': f'branch-{i}',
+                'context': f'agent_{i}',
+                'in_list': [f'premise-in-{i}-long-identifier'],
+                'out_list': [f'premise-out-{i}-long-identifier'],
+                'status': 'CONDITIONED',
+            }
+            for i in range(6)
+        ],
+    }
+    plain_node = {
+        'id': 'node-plain',
+        'type': 'Fact',
+        'content': 'Short claim.',
+        'status': 'active',
+        'confidence': 0.9,
+    }
+
+    base_cost = estimate_tokens(compile_persona(SessionState(persona=persona, user=user, memories=[], epilogue=None)))
+    # Budget big enough for plain_node (~15 tokens) but far too small for dilemma_node + 6 justification branches
+    tight_budget = base_cost + 25
+
+    prompt_plain = compile_persona(
+        SessionState(
+            persona=persona,
+            user=user,
+            memories=[],
+            epilogue=None,
+            knowledge_graph={'nodes': [plain_node], 'links': []},
+        ),
+        token_budget=tight_budget,
+    )
+    assert 'node-plain' in prompt_plain
+
+    prompt_dilemma = compile_persona(
+        SessionState(
+            persona=persona,
+            user=user,
+            memories=[],
+            epilogue=None,
+            knowledge_graph={'nodes': [dilemma_node], 'links': []},
+        ),
+        token_budget=tight_budget,
+    )
+    assert 'node-dilemma' not in prompt_dilemma
+    assert 'Tur Context Manager' in prompt_dilemma

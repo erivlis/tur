@@ -3,6 +3,7 @@ import multiprocessing as mp
 import os
 import time
 from pathlib import Path
+from typing import Any
 
 import pytest
 from filelock import FileLock
@@ -67,7 +68,7 @@ def test_lock_holder_stamping(tmp_path: Path):
     assert 'host=' in content
 
 
-def _barrier_worker(lock_path: Path, counter_file: Path, worker_id: int, barrier: mp.Barrier):
+def _barrier_worker(lock_path: Path, counter_file: Path, worker_id: int, barrier: Any):
     """Worker process that synchronizes on barrier and increments a file counter under lock."""
     barrier.wait()  # Release all workers simultaneously
 
@@ -102,7 +103,7 @@ def test_matrix_m1_multiprocessing_barrier_zero_lost_updates(tmp_path: Path):
     assert final_val == num_workers, f'Race condition detected! Expected {num_workers}, got {final_val}'
 
 
-def _worker_hold_and_release(lock_path: Path, hold_duration: float, barrier: mp.Barrier):
+def _worker_hold_and_release(lock_path: Path, hold_duration: float, barrier: Any):
     """Worker process holding a lock for a specified duration."""
     lock = FileLock(str(lock_path.resolve()))
     lock.acquire()
@@ -135,7 +136,7 @@ def test_matrix_m2_contention_fast_probe_and_polling(tmp_path: Path):
         p.join(timeout=5.0)
 
 
-def _worker_crash_with_lock(lock_path: Path, barrier: mp.Barrier):
+def _worker_crash_with_lock(lock_path: Path, barrier: Any):
     """Acquires lock and exits abnormally via os._exit to simulate hard crash."""
     barrier.wait()
     lock = FileLock(str(lock_path.resolve()))
