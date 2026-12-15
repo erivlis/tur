@@ -695,3 +695,90 @@ def test_legacy_pre_ep0152_yaml_backwards_compat(mock_session_workspace):
     assert notes[0]['is_seed'] is False
 
 
+def test_tired_logic_preserves_sibling_vector_clocks_and_no_stdout(mock_session_workspace, monkeypatch, capsys):
+    """P0-13a: Consensus sleep preserves sibling vector clocks and never prints to stdout."""
+    _tmp_path, persona_id = mock_session_workspace
+    session.start_session_logic('sess-vc', agent_id='agent_1', identifier=persona_id)
+    session.start_session_logic('sess-vc', agent_id='agent_2', identifier=persona_id)
+
+    # Advance agent_1's vector clock via a signal so it diverges from agent_2
+    session.signal_logic('sess-vc', sender='agent_1', recipient='agent_2', content='hello')
+    conn = session.get_db_connection('sess-vc')
+    try:
+        clock_before = conn.execute("SELECT vector_clock FROM agents WHERE id = 'agent_1'").fetchone()['vector_clock']
+    finally:
+        conn.close()
+
+    res1 = session.tired_logic('sess-vc', agent_id='agent_1')
+    assert 'Standby mode active' in res1
+
+    def raise_stage_err(*args, **kwargs):
+        raise RuntimeError('Simulated dreaming error')
+
+    monkeypatch.setattr('tur.memory.dreaming.stage_sleep_dreaming', raise_stage_err)
+    res2 = session.tired_logic('sess-vc', agent_id='agent_2', transcript='agent 2 log')
+    assert 'Consensus sleep reached' in res2
+
+    # Must never write to stdout (would corrupt MCP stdio JSON-RPC framing)
+    captured = capsys.readouterr()
+    assert captured.out == ''
+
+    # agent_1's vector_clock must NOT have been overwritten with agent_2's clock
+    conn = session.get_db_connection('sess-vc')
+    try:
+        row1 = conn.execute("SELECT status, vector_clock FROM agents WHERE id = 'agent_1'").fetchone()
+        row2 = conn.execute("SELECT status, vector_clock FROM agents WHERE id = 'agent_2'").fetchone()
+    finally:
+        conn.close()
+
+    assert row1['status'] == 'sleeping'
+    assert row2['status'] == 'sleeping'
+    assert row1['vector_clock'] == clock_before
+    assert row1['vector_clock'] != row2['vector_clock']
+
+
+def test_tired_logic_concurrent_consensus_single_consolidation(mock_session_workspace):
+    """P0-13a: Concurrent tired_logic calls race safely and only consolidate once."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    _tmp_path, persona_id = mock_session_workspace
+    session.start_session_logic('sess-race', agent_id='agent_1', identifier=persona_id)
+    session.start_session_logic('sess-race', agent_id='agent_2', identifier=persona_id)
+
+    payload_1 = json.dumps([{'type': 'fact', 'scope': 'incarnation', 'content': 'Concurrent fact A'}])
+    payload_2 = json.dumps([{'type': 'fact', 'scope': 'incarnation', 'content': 'Concurrent fact B'}])
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(session.tired_logic, 'sess-race', 'agent_1', None, payload_1)
+        f2 = pool.submit(session.tired_logic, 'sess-race', 'agent_2', None, payload_2)
+        results = [f1.result(), f2.result()]
+
+    consensus_hits = [r for r in results if 'Consensus sleep reached' in r]
+    assert len(consensus_hits) == 1
+
+
+def test_tired_logic_preserves_staged_memories_on_consolidation_failure(mock_session_workspace, monkeypatch):
+    """P0-13a: If consolidation fails, staged_memories are preserved and claim is rolled back."""
+    _tmp_path, persona_id = mock_session_workspace
+    session.start_session_logic('sess-fail', agent_id='agent_1', identifier=persona_id)
+    payload = json.dumps([{'type': 'fact', 'scope': 'incarnation', 'content': 'Must survive failure'}])
+
+    def boom(*args, **kwargs):
+        raise RuntimeError('Disk failure during meditation sync')
+
+    monkeypatch.setattr('tur.memory.run_meditation_sync', boom)
+    with pytest.raises(RuntimeError, match='Disk failure during meditation sync'):
+        session.tired_logic('sess-fail', agent_id='agent_1', staged_payload=payload)
+
+    conn = session.get_db_connection('sess-fail')
+    try:
+        staged_count = conn.execute('SELECT COUNT(*) FROM staged_memories').fetchone()[0]
+        sleep_events = conn.execute("SELECT COUNT(*) FROM signals WHERE type = 'sleep_event'").fetchone()[0]
+    finally:
+        conn.close()
+
+    assert staged_count == 1
+    assert sleep_events == 0
+
+
+

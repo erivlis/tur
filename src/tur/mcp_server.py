@@ -706,6 +706,7 @@ async def introspect(
     bootstrap: bool = False,
     strategy: str | None = None,
     monolithic: bool = False,
+    commit_payload: str | None = None,
     ctx: Context | None = None,
 ) -> str:
     """
@@ -717,23 +718,28 @@ async def introspect(
                          clearing any existing graph.
         strategy(str | None): Optional per-run strategy override: 'monolithic', 'chain', or 'assembly'.
         monolithic(bool): If True, runs single-pass persona introspection (shortcut for strategy='monolithic').
+        commit_payload(str | None): Optional structured ExtractedGraph JSON payload to commit directly.
     """
     active_id = get_active_persona_id()
     persona_dir = get_persona_path(active_id)
 
     try:
+        main_loop = asyncio.get_running_loop()
+        progress_futures: list[Any] = []
 
-        def on_mcp_progress(curr: int, tot: int, msg: str):
+        async def _emit_progress(curr: int, tot: int, msg: str) -> None:
+            if ctx is None:
+                return
+            with contextlib.suppress(Exception):
+                await ctx.report_progress(progress=curr, total=tot)
+            with contextlib.suppress(Exception):
+                await ctx.info(f'[{curr}/{tot}] {msg}')
+
+        def on_mcp_progress(curr: int, tot: int, msg: str) -> None:
             if ctx is not None:
                 with contextlib.suppress(Exception):
-                    t1 = asyncio.create_task(ctx.report_progress(progress=curr, total=tot))
-                    _background_tasks.add(t1)
-                    t1.add_done_callback(_background_tasks.discard)
-                    with contextlib.suppress(Exception):
-                        loop = asyncio.get_running_loop()
-                        t2 = loop.create_task(ctx.info(f'[{curr}/{tot}] {msg}'))
-                        _background_tasks.add(t2)
-                        t2.add_done_callback(_background_tasks.discard)
+                    fut = asyncio.run_coroutine_threadsafe(_emit_progress(curr, tot, msg), main_loop)
+                    progress_futures.append(fut)
 
         from tur.memory.introspection import (
             format_graph_as_mermaid,
@@ -747,20 +753,28 @@ async def introspect(
             compaction_cfg, strategy=strategy, monolithic=monolithic
         ).value
 
-        graph = run_introspection(
+        introspect_call = functools.partial(
+            run_introspection,
             persona_dir,
             bootstrap=bootstrap,
             mcp_context=ctx,
+            commit_payload=commit_payload,
             progress_callback=on_mcp_progress,
             strategy=strategy,
             monolithic=monolithic,
         )
-        await asyncio.sleep(0)
+        graph = await anyio.to_thread.run_sync(introspect_call)
+
+        for fut in progress_futures:
+            with contextlib.suppress(Exception):
+                await asyncio.wrap_future(fut)
 
         resolved_strategy = graph.graph.get('introspection_strategy') or expected_strategy
         node_count = graph.number_of_nodes()
         edge_count = graph.number_of_edges()
         mermaid = format_graph_as_mermaid(graph)
+    except HarnessDelegationError as e:
+        return e.prompt
     except LockTimeoutError:
         raise
     except Exception as e:

@@ -2,6 +2,7 @@ import contextlib
 import functools
 import hashlib
 import json
+import logging
 import os
 import re
 import sqlite3
@@ -49,6 +50,7 @@ LOCKS_DIRNAME = '.locks'
 DEFAULT_SESSION_RETENTION_HORIZON = 20
 ALEPH_CONSERVED_MSG = 'Status: Conserved. Aleph: Restored. Carry on, Lion.'
 SAFE_IDENTIFIER_REGEX = SAFE_IDENTIFIER_RE
+logger = logging.getLogger('tur.session')
 
 
 class SignalRecord(TypedDict):
@@ -1517,6 +1519,206 @@ def stage_memories_logic(session_id: str, agent_id: str, memories_json: str):
     conn.close()
 
 
+@db_retry()
+def _claim_consensus_sleep(
+    session_id: str,
+    agent_id: str,
+    staged_memories_json: str | None,
+) -> tuple[str, str | None, list[tuple[str, str, str]]]:
+    """Atomically marks agent idle, stages memories, and claims consensus sleep if all agents are idle.
+
+    Uses ``BEGIN IMMEDIATE`` so concurrent manifestations cannot both observe zero active
+    siblings and race into duplicate consolidation. Releases the SQLite write lock before
+    any file locking or disk I/O takes place.
+    """
+    conn = get_db_connection(session_id)
+    conn.isolation_level = None
+    try:
+        conn.execute('BEGIN IMMEDIATE')
+        try:
+            conn.execute(
+                "UPDATE agents SET status = 'idle', last_heartbeat = CURRENT_TIMESTAMP WHERE id = ?",
+                (agent_id,),
+            )
+            if staged_memories_json:
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO staged_memories (id, agent_id, memory_data)
+                    VALUES (?, ?, ?)
+                    """,
+                    (str(uuid.uuid4()), agent_id, staged_memories_json),
+                )
+
+            cursor = conn.cursor()
+            cursor.execute("SELECT COUNT(*) AS count FROM signals WHERE type = 'sleep_event'")
+            sleep_row = cursor.fetchone()
+            if sleep_row and sleep_row['count'] > 0:
+                conn.execute('COMMIT')
+                return 'already_claimed', None, []
+
+            cursor.execute(
+                """
+                SELECT COUNT(*) as count
+                FROM agents
+                WHERE id != ? AND status = 'active' AND last_heartbeat > datetime('now', '-300 seconds')
+                """,
+                (agent_id,),
+            )
+            count_row = cursor.fetchone()
+            other_active_count = count_row['count'] if count_row else 0
+            if other_active_count > 0:
+                conn.execute('COMMIT')
+                return 'standby', None, []
+
+            payload = f'{agent_id}|*|sleep_event|Consensus reached. Manifestations entering standby.'
+            sig_id = hashlib.sha256(
+                f'{payload}|{datetime.now(UTC).isoformat()}|{uuid.uuid4().hex}'.encode()
+            ).hexdigest()
+
+            agent_clock = get_agent_vector_clock(conn, agent_id).tick(agent_id)
+            clock_json = json.dumps(agent_clock)
+
+            conn.execute(
+                """
+                INSERT INTO signals (id, sender, recipient, type, content, vector_clock)
+                VALUES (?, ?, '*', 'sleep_event', 'Consensus reached. Manifestations entering standby.', ?)
+                """,
+                (sig_id, agent_id, clock_json),
+            )
+            # Update only the coordinating agent's vector clock; preserve siblings' clocks.
+            conn.execute(
+                "UPDATE agents SET status = 'sleeping', vector_clock = ? WHERE id = ?",
+                (clock_json, agent_id),
+            )
+            conn.execute("UPDATE agents SET status = 'sleeping' WHERE id != ?", (agent_id,))
+
+            cursor.execute('SELECT id, agent_id, memory_data FROM staged_memories ORDER BY agent_id, created_at, id')
+            staged_rows = [(str(r['id']), str(r['agent_id']), str(r['memory_data'])) for r in cursor.fetchall()]
+            conn.execute('COMMIT')
+        except Exception:
+            conn.execute('ROLLBACK')
+            raise
+        else:
+            return 'claimed', sig_id, staged_rows
+    finally:
+        conn.close()
+
+
+@db_retry()
+def _rollback_consensus_claim(session_id: str, agent_id: str, sig_id: str | None) -> None:
+    """Reverts a claimed consensus sleep signal if disk consolidation fails."""
+    conn = get_db_connection(session_id)
+    try:
+        with conn:
+            if sig_id:
+                conn.execute('DELETE FROM signals WHERE id = ?', (sig_id,))
+            conn.execute("UPDATE agents SET status = 'idle' WHERE id = ?", (agent_id,))
+    finally:
+        conn.close()
+
+
+@db_retry()
+def _clear_processed_staged_memories(session_id: str, row_ids: list[str]) -> None:
+    """Deletes only the specific staged_memories rows that were successfully consolidated."""
+    if not row_ids:
+        return
+    conn = get_db_connection(session_id)
+    try:
+        with conn:
+            conn.executemany('DELETE FROM staged_memories WHERE id = ?', [(rid,) for rid in row_ids])
+    finally:
+        conn.close()
+
+
+def _parse_staged_rows(
+    staged_rows: list[tuple[str, str, str]],
+) -> tuple[list[tuple[str, Any]], list[tuple[str, dict[str, Any]]]]:
+    """Parses JSON staged payloads into raw graph entries and L1 memory candidates."""
+    staged_entries: list[tuple[str, Any]] = []
+    l1_candidates: list[tuple[str, dict[str, Any]]] = []
+    for row_id, row_agent, raw_json in staged_rows:
+        try:
+            data = json.loads(raw_json)
+        except json.JSONDecodeError as e:
+            logger.warning('Skipping malformed staged memory row %s from %s: %s', row_id, row_agent, e)
+            continue
+        staged_entries.append((row_agent, data))
+        if isinstance(data, dict) and 'nodes' in data and 'memories' not in data:
+            continue
+        mems = data.get('memories', data.get('added_memories', [])) if isinstance(data, dict) else data
+        if isinstance(mems, list):
+            for item in mems:
+                if isinstance(item, dict):
+                    l1_candidates.append((row_agent, item))
+    return staged_entries, l1_candidates
+
+
+def _consolidate_staged_memories(
+    persona_dir: Path,
+    session_id: str,
+    staged_rows: list[tuple[str, str, str]],
+) -> tuple[list[str], int]:
+    """Saves consolidated L1 memories and runs Algebraic Meditation Sync under session.lock."""
+    from tur.memory import MemoryManager, create_provenance_and_decay, run_meditation_sync
+    from tur.models import Memory
+
+    session_lock = ensure_local_persona_dir(persona_dir) / LOCKS_DIRNAME / SESSION_LOCK_FILENAME
+    staged_entries, l1_candidates = _parse_staged_rows(staged_rows)
+
+    unique_contents: set[str] = set()
+    content_to_mem_id: dict[str, str] = {}
+    derived_ids: list[str] = []
+    dilemma_count = 0
+    session_links = [MemoryLink(uri=f'tur://session/{session_id}', relation='consolidated_from')]
+
+    with state_lock(session_lock, timeout=FAST_LOCK_TIMEOUT_SECONDS):
+        memory_manager = MemoryManager(base_dir=persona_dir)
+        for row_agent, mem_data in l1_candidates:
+            content = str(mem_data.get('content', '')).strip()
+            if not content or content in unique_contents:
+                continue
+            unique_contents.add(content)
+            raw_tags = mem_data.get('tags', [])
+            m_type = MemoryType(mem_data.get('type', 'fact'))
+            m_scope = MemoryScope(mem_data.get('scope', MemoryScope.INCARNATION))
+            m_conf = float(mem_data.get('confidence', 1.0))
+            prov, dec = create_provenance_and_decay(
+                memory_type=m_type,
+                source_agent=row_agent,
+            )
+            memory = Memory(
+                type=m_type,
+                scope=m_scope,
+                tags=list(dict.fromkeys([*raw_tags, 'dreaming', 'consolidated'])),
+                content=content,
+                links=list(session_links),
+                source_session=session_id,
+                confidence=m_conf,
+                provenance=prov,
+                decay=dec,
+            )
+            memory_manager.save(memory)
+            derived_ids.append(memory.id)
+            content_to_mem_id[content] = memory.id
+
+        has_staged_graph_work = any(
+            (isinstance(d, dict) and (d.get('nodes') or d.get('memories') or d.get('added_memories')))
+            or (isinstance(d, list) and len(d) > 0)
+            for _, d in staged_entries
+        )
+        if has_staged_graph_work:
+            _, consensus_report = run_meditation_sync(
+                persona_dir=persona_dir,
+                staged_entries=staged_entries,
+                memory_id_map=content_to_mem_id,
+                verify_integrity=True,
+                persist=True,
+            )
+            dilemma_count = len(consensus_report.dilemmas_created)
+
+    return derived_ids, dilemma_count
+
+
 def tired_logic(
     session_id: str,
     agent_id: str,
@@ -1524,139 +1726,35 @@ def tired_logic(
     staged_payload: str | None = None,
 ) -> str:
     """Marks agent as idle, runs staged dreaming, and executes Meditation Sync when all agents are idle."""
-    conn = get_db_connection(session_id)
-    with conn:
-        conn.execute("UPDATE agents SET status = 'idle', last_heartbeat = CURRENT_TIMESTAMP WHERE id = ?", (agent_id,))
-    conn.close()
-
     active_id = get_active_persona_id()
 
+    staged_memories_json: str | None = None
     if staged_payload:
-        stage_memories_logic(session_id, agent_id, staged_payload)
+        staged_memories_json = staged_payload
     elif transcript:
         try:
             from tur.memory.dreaming import stage_sleep_dreaming
 
-            memories_json = stage_sleep_dreaming(transcript)
-            stage_memories_logic(session_id, agent_id, memories_json)
+            staged_memories_json = stage_sleep_dreaming(transcript)
         except Exception as e:
-            print(f'Error during stage dreaming: {e}')
+            logger.warning('Error during stage dreaming for agent %s: %s', agent_id, e)
 
-    conn = get_db_connection(session_id)
-    other_active_count = 0
-    with conn:
-        cursor = conn.cursor()
-        cursor.execute(
-            """
-            SELECT COUNT(*) as count
-            FROM agents
-            WHERE id != ? AND status = 'active' AND last_heartbeat > datetime('now', '-300 seconds')
-            """,
-            (agent_id,),
-        )
-        count_row = cursor.fetchone()
-        other_active_count = count_row['count'] if count_row else 0
-
-    if other_active_count > 0:
-        conn.close()
+    outcome, sig_id, staged_rows = _claim_consensus_sleep(session_id, agent_id, staged_memories_json)
+    if outcome == 'standby':
         return f"Agent '{agent_id}' is ready to sleep. Standby mode active (postponed until other processes idle)."
+    if outcome == 'already_claimed':
+        return f"Consensus sleep already initiated by another manifestation; agent '{agent_id}' entering standby."
 
-    dilemma_count = 0
-    with conn:
-        cursor = conn.cursor()
-        payload = f'{agent_id}|*|sleep_event|Consensus reached. Manifestations entering standby.'
-        sig_id = hashlib.sha256(f'{payload}|{datetime.now(UTC).isoformat()}|{uuid.uuid4().hex}'.encode()).hexdigest()
+    persona_dir = get_persona_path(active_id)
+    try:
+        derived_ids, dilemma_count = _consolidate_staged_memories(persona_dir, session_id, staged_rows)
+    except Exception:
+        with contextlib.suppress(Exception):
+            _rollback_consensus_claim(session_id, agent_id, sig_id)
+        raise
 
-        agent_clock = get_agent_vector_clock(conn, agent_id).tick(agent_id)
-        clock_json = json.dumps(agent_clock)
+    _clear_processed_staged_memories(session_id, [row_id for row_id, _, _ in staged_rows])
 
-        conn.execute(
-            """
-            INSERT INTO signals (id, sender, recipient, type, content, vector_clock)
-            VALUES (?, ?, '*', 'sleep_event', 'Consensus reached. Manifestations entering standby.', ?)
-            """,
-            (sig_id, agent_id, clock_json),
-        )
-        conn.execute("UPDATE agents SET status = 'sleeping', vector_clock = ?", (clock_json,))
-
-        cursor.execute('SELECT agent_id, memory_data FROM staged_memories ORDER BY agent_id, created_at, id')
-        staged_rows = cursor.fetchall()
-
-        from tur.memory import MemoryManager, create_provenance_and_decay, run_meditation_sync
-        from tur.models import Memory
-
-        persona_dir = get_persona_path(active_id)
-        session_lock = ensure_local_persona_dir(persona_dir) / LOCKS_DIRNAME / SESSION_LOCK_FILENAME
-        with state_lock(session_lock, timeout=FAST_LOCK_TIMEOUT_SECONDS):
-            memory_manager = MemoryManager(base_dir=persona_dir)
-
-            staged_entries: list[tuple[str, Any]] = []
-            l1_candidates: list[tuple[str, dict[str, Any]]] = []
-            for row in staged_rows:
-                row_agent = str(row['agent_id'])
-                with contextlib.suppress(Exception):
-                    data = json.loads(row['memory_data'])
-                    staged_entries.append((row_agent, data))
-                    if isinstance(data, dict) and 'nodes' in data and 'memories' not in data:
-                        continue
-                    mems = data.get('memories', data.get('added_memories', [])) if isinstance(data, dict) else data
-                    if isinstance(mems, list):
-                        for item in mems:
-                            if isinstance(item, dict):
-                                l1_candidates.append((row_agent, item))
-
-            unique_contents: set[str] = set()
-            content_to_mem_id: dict[str, str] = {}
-            derived_ids: list[str] = []
-            session_links = [MemoryLink(uri=f'tur://session/{session_id}', relation='consolidated_from')]
-            for row_agent, mem_data in l1_candidates:
-                content = str(mem_data.get('content', '')).strip()
-                if not content or content in unique_contents:
-                    continue
-                unique_contents.add(content)
-                with contextlib.suppress(Exception):
-                    raw_tags = mem_data.get('tags', [])
-                    m_type = MemoryType(mem_data.get('type', 'fact'))
-                    m_scope = MemoryScope(mem_data.get('scope', MemoryScope.INCARNATION))
-                    m_conf = float(mem_data.get('confidence', 1.0))
-                    prov, dec = create_provenance_and_decay(
-                        memory_type=m_type,
-                        source_agent=row_agent,
-                    )
-                    memory = Memory(
-                        type=m_type,
-                        scope=m_scope,
-                        tags=list(dict.fromkeys([*raw_tags, 'dreaming', 'consolidated'])),
-                        content=content,
-                        links=list(session_links),
-                        source_session=session_id,
-                        confidence=m_conf,
-                        provenance=prov,
-                        decay=dec,
-                    )
-                    memory_manager.save(memory)
-                    derived_ids.append(memory.id)
-                    content_to_mem_id[content] = memory.id
-
-            # Execute EP-0122 Algebraic Meditation Sync over staged manifestation subgraphs
-            has_staged_graph_work = any(
-                (isinstance(d, dict) and (d.get('nodes') or d.get('memories') or d.get('added_memories')))
-                or (isinstance(d, list) and len(d) > 0)
-                for _, d in staged_entries
-            )
-            if has_staged_graph_work:
-                _, consensus_report = run_meditation_sync(
-                    persona_dir=persona_dir,
-                    staged_entries=staged_entries,
-                    memory_id_map=content_to_mem_id,
-                    verify_integrity=True,
-                    persist=True,
-                )
-                dilemma_count = len(consensus_report.dilemmas_created)
-
-            conn.execute('DELETE FROM staged_memories')
-
-    conn.close()
     mark_session_consolidated(
         persona_dir,
         session_id,

@@ -316,13 +316,15 @@ def test_popper_belief_revision_conflict_resolution():
 
 
 def test_pluggable_compaction_pipeline_dynamic_loading():
-    # 1. Test successful custom loading
+    # 1. Test successful custom loading enforces mandatory IntegrityVerifier + BoundaryEnforcer
     config = {'subagents': [{'name': 'CustomTMS', 'class': 'tur.memory.introspection.TruthMaintenanceEngine'}]}
     assembly = IntrospectionAssembly(config)
-    assert len(assembly.agents) == 1
-    assert isinstance(assembly.agents[0], TruthMaintenanceEngine)
+    assert len(assembly.agents) == 3
+    assert isinstance(assembly.agents[0], IntegrityVerifier)
+    assert isinstance(assembly.agents[1], TruthMaintenanceEngine)
+    assert isinstance(assembly.agents[2], BoundaryEnforcer)
 
-    # 2. Test invalid import path raising ImportError
+    # 2. Test disallowed / invalid import paths raise ImportError
     bad_config = {'subagents': [{'name': 'BadAgent', 'class': 'nonexistent_module.NonexistentClass'}]}
     with pytest.raises(ImportError) as exc:
         IntrospectionAssembly(bad_config)
@@ -331,9 +333,10 @@ def test_pluggable_compaction_pipeline_dynamic_loading():
     # 3. Test empty configuration fallback to default assembly
     empty_assembly = IntrospectionAssembly(None)
     assert len(empty_assembly.agents) == 9
-    from tur.memory.introspection import IntegrityVerifier
-
     assert isinstance(empty_assembly.agents[0], IntegrityVerifier)
+    assert isinstance(empty_assembly.agents[-1], BoundaryEnforcer) or any(
+        isinstance(a, BoundaryEnforcer) for a in empty_assembly.agents
+    )
 
 
 def test_harness_delegation_error_cli(temp_workspace, monkeypatch):
@@ -987,4 +990,49 @@ def test_introspect_cli_monolithic_and_chain_flags(temp_workspace):
     assert chain_res.exit_code == 0
     assert 'strategy: chain' in chain_res.output
     assert 'Introspection (chain) completed successfully' in chain_res.output
+
+
+def test_introspection_assembly_blocks_disallowed_modules_and_non_subagents():
+    """P0-07: Arbitrary module loading and non-IntrospectionSubagent classes are rejected."""
+    for bad_class in (
+        'os.system',
+        'subprocess.Popen',
+        'builtins.eval',
+        'tur.memory.introspection.run_introspection',
+        'tur.memory.introspection.IntrospectionSubagent',
+        'NoModulePrefix',
+    ):
+        with pytest.raises(ImportError, match='Failed to load compaction subagent'):
+            IntrospectionAssembly({'subagents': [{'name': 'Evil', 'class': bad_class}]})
+
+
+def test_save_l2_graph_to_okf_containment_and_atomic_preservation(temp_workspace, monkeypatch):
+    """P0-07 & F-19: OKF persistence blocks path traversal and preserves prior files on write failure."""
+    _, persona_dir = temp_workspace
+
+    initial = nx.DiGraph()
+    initial.add_node('safe-concept', type='Fact', content='Existing safe concept', status='active', confidence=1.0)
+    save_l2_graph_to_okf(initial, persona_dir)
+    safe_path = persona_dir / 'concepts' / 'active' / 'safe-concept.md'
+    assert safe_path.exists()
+
+    # Path traversal must fail BEFORE unlinking existing concept files
+    malicious = nx.DiGraph()
+    malicious.add_node('../escape', type='Fact', content='Bad', status='active', confidence=1.0)
+    with pytest.raises(ValueError, match='CONTAINMENT FAILURE'):
+        save_l2_graph_to_okf(malicious, persona_dir)
+    assert safe_path.exists()
+
+    # A mid-write I/O error must preserve previously persisted OKF files
+    updated = nx.DiGraph()
+    updated.add_node('new-concept', type='Fact', content='New', status='active', confidence=1.0)
+
+    def fail_replace(_src, _dst):
+        raise OSError('Simulated disk full')
+
+    monkeypatch.setattr(os, 'replace', fail_replace)
+    with pytest.raises(OSError, match='Simulated disk full'):
+        save_l2_graph_to_okf(updated, persona_dir)
+    assert safe_path.exists()
+
 

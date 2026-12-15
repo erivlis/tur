@@ -823,3 +823,60 @@ async def test_mcp_sleep_preserves_session_on_delegation_and_targets_historical_
     assert mcp_server._active_session_id == 'sess-live'
 
 
+async def test_mcp_introspect_offloads_to_thread_delegation_and_commit_payload(mock_mcp_env, monkeypatch):
+    """P0-08: MCP introspect offloads to a worker thread, surfaces delegation, and accepts commit_payload."""
+    import threading
+    from unittest.mock import AsyncMock, create_autospec
+
+    import networkx as nx
+    from mcp.server.mcpserver.context import Context
+    from mcp.server.session import ServerSession
+    from mcp.types import CreateMessageResult, TextContent
+
+    import tur.memory.introspection as introspection
+    from tur._helpers import _mcp_sample, run_async
+    from tur.models import HarnessDelegationError
+
+    main_thread_id = threading.get_ident()
+    observed: dict = {}
+
+    def sampling_run_intro(*args, **kwargs):
+        observed['worker_thread_id'] = threading.get_ident()
+        observed['commit_payload'] = kwargs.get('commit_payload')
+        ctx = kwargs.get('mcp_context')
+        if ctx is not None:
+            # Must succeed without deadlocking because run_introspection runs in an AnyIO worker thread
+            observed['sampled'] = run_async(_mcp_sample(ctx, 'extract ontology'))
+        g = nx.DiGraph()
+        g.add_node('sampled-node', type='Fact', content='Sampled')
+        return g
+
+    monkeypatch.setattr(introspection, 'run_introspection', sampling_run_intro)
+
+    ctx = create_autospec(Context, instance=True)
+    server_session = create_autospec(ServerSession, instance=True)
+    server_session.create_message = AsyncMock(
+        return_value=CreateMessageResult(
+            role='assistant',
+            content=TextContent(type='text', text='sampled-ok'),
+            model='test-model',
+        )
+    )
+    ctx.session = server_session
+
+    res = await mcp_server.introspect(commit_payload='{"nodes": [], "edges": []}', ctx=ctx)
+    assert 'Introspection complete' in res
+    assert observed['worker_thread_id'] != main_thread_id
+    assert observed['sampled'] == 'sampled-ok'
+    assert observed['commit_payload'] == '{"nodes": [], "edges": []}'
+
+    # Delegation error must return the prompt verbatim rather than an error wrapper
+    def raise_delegation(*args, **kwargs):
+        raise HarnessDelegationError('# TUR DELEGATION: Introspect')
+
+    monkeypatch.setattr(introspection, 'run_introspection', raise_delegation)
+    res_del = await mcp_server.introspect()
+    assert res_del == '# TUR DELEGATION: Introspect'
+
+
+

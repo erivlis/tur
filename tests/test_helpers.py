@@ -50,6 +50,17 @@ def test_run_async_inside_thread_with_loop():
     assert res == 'from_coro'
 
 
+@pytest.mark.asyncio
+async def test_run_async_rejects_direct_call_on_running_event_loop():
+    """Calling run_async directly from the running event loop thread fails fast instead of deadlocking."""
+
+    async def sample_coro():
+        return 'never'
+
+    with pytest.raises(RuntimeError, match='cannot block on a running event loop thread'):
+        run_async(sample_coro())
+
+
 def _make_autospec_ctx(create_message_return):
     """Build a live-signature Context + ServerSession double matching MCP SDK v2."""
     ctx = create_autospec(Context, instance=True)

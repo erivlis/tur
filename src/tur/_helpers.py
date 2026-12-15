@@ -46,8 +46,11 @@ def run_async(coro: Any) -> Any:
         loop = None
 
     if loop is not None and loop.is_running():
-        future = asyncio.run_coroutine_threadsafe(coro, loop)
-        return future.result()
+        coro.close()
+        raise RuntimeError(
+            'run_async() cannot block on a running event loop thread; '
+            'offload the synchronous caller with anyio.to_thread.run_sync().'
+        )
     return asyncio.run(coro)
 
 

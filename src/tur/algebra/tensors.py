@@ -50,7 +50,7 @@ class ProvenanceTensor:
                 fresh ``ProvenanceSemiring()`` if omitted.
         """
         self._semiring = semiring or ProvenanceSemiring()
-        self._trie: AlgebraicTrie[tuple[str, str, str], dict] = AlgebraicTrie(
+        self._trie: Any = AlgebraicTrie(
             semiring=self._semiring,
         )
 
@@ -122,37 +122,37 @@ class ProvenanceTensor:
         """
         result: dict[tuple[str, str], dict] = {}
 
-        # Index outgoing edges by source for relation_1
-        outgoing_r1: dict[str, list[tuple[str, dict]]] = {}
-        # Index incoming edges by target for relation_2
-        incoming_r2: dict[str, list[tuple[str, dict]]] = {}
+        # Index edges (src, r1, j) by intermediate target j
+        incoming_r1: dict[str, list[tuple[str, dict]]] = {}
+        # Index edges (j, r2, tgt) by intermediate source j
+        outgoing_r2: dict[str, list[tuple[str, dict]]] = {}
 
         for (src, rel, tgt), prov in self._trie.items():
             if rel == relation_1:
-                outgoing_r1.setdefault(src, []).append((tgt, prov))
+                incoming_r1.setdefault(tgt, []).append((src, prov))
             if rel == relation_2:
-                incoming_r2.setdefault(tgt, []).append((src, prov))
+                outgoing_r2.setdefault(src, []).append((tgt, prov))
 
-        # Contract: for each intermediate j that appears in both indexes
-        # r1_edges: j --r1--> x  (tuples: (x, prov))
-        # r2_edges: y --r2--> j  (tuples: (y, prov))
-        # Composed path: y --r2--> j --r1--> x, so key = (y, x)
-        for j, r1_edges in outgoing_r1.items():
+        # Contract over intermediate j:
+        # r1_edges: src --r1--> j  (tuples: (src, prov_ij))
+        # r2_edges: j --r2--> tgt  (tuples: (tgt, prov_jk))
+        # Composed path: src --r1--> j --r2--> tgt, so key = (src, tgt)
+        for j, r1_edges in incoming_r1.items():
             if intermediate is not None and j != intermediate:
                 continue
-            r2_edges = incoming_r2.get(j, [])
+            r2_edges = outgoing_r2.get(j, [])
             if not r2_edges:
                 continue
-            for x, prov_jx in r1_edges:
-                for y, prov_yj in r2_edges:
+            for src, prov_ij in r1_edges:
+                for tgt, prov_jk in r2_edges:
                     # Conjunctive chain: ⊗ the two provenance polynomials
-                    chained = self._semiring.mul(prov_yj, prov_jx)
-                    key = (y, x)
+                    chained = self._semiring.mul(prov_ij, prov_jk)
+                    key = (src, tgt)
                     if key in result:
                         # Disjunctive merge: ⊕ existing with new
-                        result[key] = self._semiring.add(result[key], chained)
+                        result[key] = dict(self._semiring.add(result[key], chained))
                     else:
-                        result[key] = chained
+                        result[key] = dict(chained)
 
         return result
 

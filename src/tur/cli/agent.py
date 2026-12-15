@@ -488,6 +488,7 @@ def metrics(
         'Algebraic Connectivity', f'{report.algebraic_connectivity} [dim]({report.connectivity_status})[/dim]'
     )
     table.add_row('Modularity Score (Q)', f'{report.modularity_score}')
+    table.add_row('Betti Numbers (β₀/β₁/β₂)', f'{report.betti_0} / {report.betti_1} / {report.betti_2}')
 
     console.print(Panel(table, title=f'[bold]System Metrics: {report.persona_name}[/bold]', border_style='cyan'))
 

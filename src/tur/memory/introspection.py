@@ -1005,6 +1005,8 @@ class GraphPruner(IntrospectionSubagent):
         return graph, context
 
 
+ALLOWED_SUBAGENT_MODULES: frozenset[str] = frozenset({'tur.memory.introspection'})
+
 SUBAGENT_REGISTRY: dict[str, type[IntrospectionSubagent]] = {
     'IntegrityVerifier': IntegrityVerifier,
     'OntologyExtractor': OntologyExtractor,
@@ -1026,6 +1028,30 @@ def _instantiate_stage_by_name(stage_name: str) -> IntrospectionSubagent:
         valid = ', '.join(DEFAULT_ASSEMBLY_STAGES)
         raise ValueError(f"Unknown introspection stage '{stage_name}'. Valid built-in stages: {valid}.")
     return cls()
+
+
+def _load_subagent_class(class_path: str) -> type[IntrospectionSubagent]:
+    """Validates module allowlist and subclass contract before returning an IntrospectionSubagent class."""
+    import importlib
+
+    if '.' not in class_path:
+        raise ValueError(f'Invalid subagent class path: {class_path}')
+    module_path, class_name = class_path.rsplit('.', 1)
+    if module_path == 'tur.introspection':
+        module_path = 'tur.memory.introspection'
+    if module_path not in ALLOWED_SUBAGENT_MODULES:
+        raise ValueError(
+            f"Disallowed subagent module '{module_path}'. Allowed modules: {sorted(ALLOWED_SUBAGENT_MODULES)}."
+        )
+    module = importlib.import_module(module_path)
+    agent_cls = getattr(module, class_name)
+    if (
+        not isinstance(agent_cls, type)
+        or not issubclass(agent_cls, IntrospectionSubagent)
+        or agent_cls is IntrospectionSubagent
+    ):
+        raise TypeError(f"'{class_path}' is not a valid IntrospectionSubagent subclass.")
+    return agent_cls
 
 
 # Introspection Strategy Coordinator
@@ -1062,17 +1088,11 @@ class IntrospectionAssembly:
         # Strategy: ASSEMBLY
         agents: list[IntrospectionSubagent] = []
         if self.config.subagents:
-            import importlib
-
             for agent_cfg in self.config.subagents:
                 class_path = agent_cfg.get('class')
                 if class_path:
                     try:
-                        module_path, class_name = class_path.rsplit('.', 1)
-                        if module_path == 'tur.introspection':
-                            module_path = 'tur.memory.introspection'
-                        module = importlib.import_module(module_path)
-                        agent_cls = getattr(module, class_name)
+                        agent_cls = _load_subagent_class(str(class_path))
                         agents.append(agent_cls())
                     except Exception as e:
                         raise ImportError(f'Failed to load compaction subagent {class_path}: {e}') from e
@@ -1084,6 +1104,12 @@ class IntrospectionAssembly:
 
         if not agents:
             agents = [_instantiate_stage_by_name(stage_name) for stage_name in DEFAULT_ASSEMBLY_STAGES]
+        else:
+            # Enforce mandatory containment stages: IntegrityVerifier first, BoundaryEnforcer last
+            if not any(isinstance(agent, IntegrityVerifier) for agent in agents):
+                agents.insert(0, IntegrityVerifier())
+            if not any(isinstance(agent, BoundaryEnforcer) for agent in agents):
+                agents.append(BoundaryEnforcer())
 
         return agents
 
@@ -1326,8 +1352,26 @@ def _build_okf_frontmatter(
     return frontmatter
 
 
+def _validate_okf_node_id(node_id: str, target_dir: Path) -> Path:
+    """Validates a node ID against path traversal and returns its resolved OKF file path."""
+    if not node_id or not isinstance(node_id, str) or '\x00' in node_id:
+        raise ValueError(f"CONTAINMENT FAILURE: Invalid node ID '{node_id}'.")
+    if '..' in node_id or '/' in node_id or '\\' in node_id:
+        raise ValueError(f"CONTAINMENT FAILURE: Security violation in node ID '{node_id}'.")
+    file_path = target_dir / f'{node_id}.md'
+    resolved_dir = target_dir.resolve()
+    resolved_file = file_path.resolve()
+    if resolved_file.parent != resolved_dir:
+        raise ValueError(f"CONTAINMENT FAILURE: Node ID '{node_id}' escapes concepts directory.")
+    return file_path
+
+
 def save_l2_graph_to_okf(graph: nx.DiGraph, persona_dir: Path):
-    """Saves every L2 concept node to its own OKF file under active or archive concepts folders."""
+    """Saves every L2 concept node to its own OKF file under active or archive concepts folders.
+
+    Writes all new/updated concept files atomically before pruning stale files so an
+    interrupted or failing write never wipes existing L2 concepts.
+    """
     from tur.memory.consensus import serialize_graph_for_storage
 
     safe_graph = serialize_graph_for_storage(graph)
@@ -1337,12 +1381,8 @@ def save_l2_graph_to_okf(graph: nx.DiGraph, persona_dir: Path):
     active_dir.mkdir(parents=True, exist_ok=True)
     archive_dir.mkdir(parents=True, exist_ok=True)
 
-    for folder in (active_dir, archive_dir):
-        for f in folder.glob('*.md'):
-            with contextlib.suppress(Exception):
-                os.chmod(f, stat.S_IRUSR | stat.S_IWUSR)
-                f.unlink()
-
+    # Pre-validate all node IDs and build payloads before touching disk
+    pending_writes: list[tuple[Path, Path, str, str]] = []
     for node in safe_graph.nodes:
         node_data = safe_graph.nodes[node]
         confidence = float(node_data.get('confidence', 1.0))
@@ -1355,27 +1395,42 @@ def save_l2_graph_to_okf(graph: nx.DiGraph, persona_dir: Path):
             target_dir = active_dir
             final_status = status if status == 'conditioned' else 'active'
 
+        file_path = _validate_okf_node_id(str(node), target_dir)
         relations = _build_okf_relations(safe_graph, node)
         frontmatter = _build_okf_frontmatter(node, node_data, final_status, confidence, relations)
 
         yaml_part = yaml.dump(frontmatter, sort_keys=False, default_flow_style=False)
         body = f'# Details\n\n{node_data.get("content", "")}\n'
         okf_content = f'---\n{yaml_part}---\n\n{body}'
+        pending_writes.append((target_dir, file_path, str(node), okf_content))
 
-        file_path = target_dir / f'{node}.md'
-        fd, tmp_path = tempfile.mkstemp(dir=target_dir, prefix=f'{node}.tmp.')
+    written_files: set[Path] = set()
+    for target_dir, file_path, node_str, okf_content in pending_writes:
+        fd, tmp_path = tempfile.mkstemp(dir=target_dir, prefix=f'{node_str}.tmp.')
         try:
             with open(fd, 'w', encoding='utf-8') as f:
                 f.write(okf_content)
                 f.flush()
                 os.fsync(f.fileno())
+            if file_path.exists():
+                with contextlib.suppress(OSError):
+                    os.chmod(file_path, stat.S_IRUSR | stat.S_IWUSR)
             os.replace(tmp_path, file_path)
             with contextlib.suppress(Exception):
                 os.chmod(file_path, stat.S_IRUSR)
+            written_files.add(file_path.resolve())
         except Exception:
             with contextlib.suppress(OSError):
                 os.remove(tmp_path)
             raise
+
+    # Prune stale OKF files only after all replacement writes have succeeded
+    for folder in (active_dir, archive_dir):
+        for existing in folder.glob('*.md'):
+            if existing.resolve() not in written_files:
+                with contextlib.suppress(Exception):
+                    os.chmod(existing, stat.S_IRUSR | stat.S_IWUSR)
+                    existing.unlink()
 
 
 def run_introspection(
