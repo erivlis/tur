@@ -9,16 +9,30 @@ and lease TTL expiration handling.
 from __future__ import annotations
 
 import json
+import logging
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from tur.session import (
+    db_retry,
     get_db_connection,
+    init_db,
     read_board_logic,
+    session_db_exists,
     write_board_logic,
 )
+
+logger = logging.getLogger('tur.task')
+
+
+def _parse_utc_timestamp(raw: str) -> datetime:
+    """Parse an ISO-8601 or SQLite UTC timestamp string into a timezone-aware UTC datetime."""
+    dt = datetime.fromisoformat(str(raw).replace('Z', '+00:00'))
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
 
 
 class WorkItem(BaseModel):
@@ -96,10 +110,15 @@ def get_task(session_id: str, task_id: str | None = None) -> Task | None:
         return None
 
 
+@db_retry()
 def list_tasks(session_id: str) -> list[Task]:
     """Discovers all tasks registered on the session board."""
+    if not session_db_exists(session_id):
+        return []
+
     conn = get_db_connection(session_id)
-    with conn:
+    try:
+        init_db(conn)
         cursor = conn.cursor()
         cursor.execute(
             """
@@ -110,7 +129,8 @@ def list_tasks(session_id: str) -> list[Task]:
             """
         )
         rows = cursor.fetchall()
-    conn.close()
+    finally:
+        conn.close()
 
     seen_ids: set[str] = set()
     tasks: list[Task] = []
@@ -129,40 +149,76 @@ def list_tasks(session_id: str) -> list[Task]:
     return tasks
 
 
+def _is_lease_expired_on_conn(task: Task, conn: Any) -> bool:
+    """Checks whether a task's lease has expired using an open SQLite connection."""
+    if task.status != 'in_progress' or not task.manifestation or not task.manifestation.claimed_at:
+        return False
+
+    try:
+        claimed_dt = _parse_utc_timestamp(task.manifestation.claimed_at)
+    except Exception as e:
+        logger.warning(
+            "Failed to parse claimed_at '%s' for task '%s': %s",
+            task.manifestation.claimed_at,
+            task.task_id,
+            e,
+        )
+        return False
+
+    ttl_minutes = task.manifestation.lease_ttl_minutes or 60
+    now_utc = datetime.now(UTC)
+    if now_utc <= claimed_dt + timedelta(minutes=ttl_minutes):
+        return False
+
+    cursor = conn.cursor()
+    cursor.execute('SELECT last_heartbeat FROM agents WHERE id = ?', (task.manifestation.agent_id,))
+    row = cursor.fetchone()
+    if row and row['last_heartbeat']:
+        try:
+            hb_dt = _parse_utc_timestamp(str(row['last_heartbeat']))
+            if now_utc <= hb_dt + timedelta(minutes=ttl_minutes):
+                return False
+        except Exception as e:
+            logger.warning(
+                "Failed to parse last_heartbeat '%s' for agent '%s': %s",
+                row['last_heartbeat'],
+                task.manifestation.agent_id,
+                e,
+            )
+
+    return True
+
+
+@db_retry()
 def is_lease_expired(task: Task, session_id: str) -> bool:
     """Checks if the task's manifestation lease has expired."""
     if task.status != 'in_progress' or not task.manifestation or not task.manifestation.claimed_at:
         return False
 
     try:
-        claimed_dt = datetime.fromisoformat(task.manifestation.claimed_at.replace('Z', '+00:00'))
-    except Exception:
+        claimed_dt = _parse_utc_timestamp(task.manifestation.claimed_at)
+    except Exception as e:
+        logger.warning(
+            "Failed to parse claimed_at '%s' for task '%s': %s",
+            task.manifestation.claimed_at,
+            task.task_id,
+            e,
+        )
         return False
 
     ttl_minutes = task.manifestation.lease_ttl_minutes or 60
-    expiry_time = claimed_dt + timedelta(minutes=ttl_minutes)
-
-    if datetime.now(UTC) <= expiry_time:
+    if datetime.now(UTC) <= claimed_dt + timedelta(minutes=ttl_minutes):
         return False
 
-    # Check agent heartbeat in SQLite if available
-    agent_id = task.manifestation.agent_id
+    if not session_db_exists(session_id):
+        return True
+
     conn = get_db_connection(session_id)
-    with conn:
-        cursor = conn.cursor()
-        cursor.execute('SELECT last_heartbeat FROM agents WHERE id = ?', (agent_id,))
-        row = cursor.fetchone()
-    conn.close()
-
-    if row and row['last_heartbeat']:
-        try:
-            hb_dt = datetime.fromisoformat(str(row['last_heartbeat']).replace('Z', '+00:00'))
-            if datetime.now(UTC) <= hb_dt + timedelta(minutes=ttl_minutes):
-                return False
-        except Exception:
-            pass
-
-    return True
+    try:
+        init_db(conn)
+        return _is_lease_expired_on_conn(task, conn)
+    finally:
+        conn.close()
 
 
 def check_dependencies(depends_on: list[str], session_id: str) -> tuple[bool, list[str]]:
@@ -179,6 +235,20 @@ def check_dependencies(depends_on: list[str], session_id: str) -> tuple[bool, li
     return len(unmet) == 0, unmet
 
 
+def _should_mirror_default(current_default: str | None, task: Task) -> bool:
+    """Returns True when ``task`` should mirror into ``'task'`` without clobbering another active task."""
+    if not current_default:
+        return True
+    try:
+        def_data = json.loads(current_default)
+        def_task_id = def_data.get('task_id')
+        if def_task_id and def_task_id != task.task_id and def_data.get('status') == 'in_progress':
+            return False
+    except Exception:
+        return True
+    return True
+
+
 def save_task(session_id: str, task: Task, updated_by: str) -> None:
     """Persists a Task to the session board under namespaced and default keys."""
     namespaced_key = get_task_key(task.task_id)
@@ -187,27 +257,35 @@ def save_task(session_id: str, task: Task, updated_by: str) -> None:
     # Always write to the namespaced coordinate
     write_board_logic(session_id, namespaced_key, payload, updated_by)
 
-    # Mirror to default task key if active or default
+    # Mirror to default task key only when empty, same task, or prior default is no longer active
     current_default = read_board_logic(session_id, 'task')
-    should_mirror = True
-    if current_default:
-        try:
-            def_data = json.loads(current_default)
-            # Only mirror if default is empty, or matches this task, or this task is newly in_progress
-            if (
-                def_data.get('task_id')
-                and def_data.get('task_id') != task.task_id
-                and def_data.get('status') == 'in_progress'
-                and task.status != 'in_progress'
-            ):
-                should_mirror = False
-        except Exception:
-            pass
-
-    if should_mirror:
+    if _should_mirror_default(current_default, task):
         write_board_logic(session_id, 'task', payload, updated_by)
 
 
+def _ensure_claim_allowed(
+    existing: Task | None,
+    task_id: str,
+    agent_id: str,
+    force: bool,
+    conn: Any,
+) -> None:
+    """Raises TaskConflictError when another manifestation holds an active lease."""
+    if (
+        existing
+        and existing.status == 'in_progress'
+        and not force
+        and existing.manifestation
+        and existing.manifestation.agent_id != agent_id
+        and not _is_lease_expired_on_conn(existing, conn)
+    ):
+        raise ValueError(
+            f"TaskConflictError: Task '{task_id}' is currently claimed by "
+            f"'{existing.manifestation.agent_id}' (lease active). Pass force=True to reclaim."
+        )
+
+
+@db_retry()
 def claim_task(
     session_id: str,
     task_id: str,
@@ -221,55 +299,117 @@ def claim_task(
     lease_ttl_minutes: int = 60,
     force: bool = False,
 ) -> Task:
-    """Claims a task for a manifestation."""
-    existing = get_task(session_id, task_id)
-    if (
-        existing
-        and existing.status == 'in_progress'
-        and not force
-        and existing.manifestation
-        and existing.manifestation.agent_id != agent_id
-        and not is_lease_expired(existing, session_id)
-    ):
-        raise ValueError(
-            f"TaskConflictError: Task '{task_id}' is currently claimed by "
-            f"'{existing.manifestation.agent_id}' (lease active). Pass force=True to reclaim."
-        )
+    """Atomically claims a task for a manifestation inside a single SQLite write transaction."""
+    namespaced_key = get_task_key(task_id)
+    conn = get_db_connection(session_id)
+    try:
+        init_db(conn)
+        conn.isolation_level = None
+        conn.execute('BEGIN IMMEDIATE')
+        try:
+            cursor = conn.cursor()
 
-    deps = depends_on if depends_on is not None else (existing.depends_on if existing else [])
-    all_met, _ = check_dependencies(deps, session_id)
-    initial_status: Literal['in_progress', 'blocked'] = 'in_progress' if all_met else 'blocked'
+            # Load existing task atomically under the write lock
+            cursor.execute('SELECT value FROM session_state WHERE key = ?', (namespaced_key,))
+            row = cursor.fetchone()
+            existing: Task | None = None
+            if row:
+                with_data = json.loads(row['value'])
+                existing = Task.model_validate(with_data)
+            elif namespaced_key != 'task':
+                cursor.execute("SELECT value FROM session_state WHERE key = 'task'")
+                def_row = cursor.fetchone()
+                if def_row:
+                    try:
+                        def_data = json.loads(def_row['value'])
+                        if def_data.get('task_id') == task_id:
+                            existing = Task.model_validate(def_data)
+                    except Exception:
+                        pass
 
-    items: list[WorkItem] = []
-    if work_items:
-        items = [WorkItem(title=w, done=False) for w in work_items]
-    elif existing and existing.work_items:
-        items = existing.work_items
+            _ensure_claim_allowed(existing, task_id, agent_id, force, conn)
 
-    now_iso = datetime.now(UTC).isoformat()
-    manifestation = ManifestationInfo(
-        agent_id=agent_id,
-        harness=harness,
-        claimed_at=now_iso,
-        lease_ttl_minutes=lease_ttl_minutes,
-    )
+            deps = depends_on if depends_on is not None else (existing.depends_on if existing else [])
+            if deps:
+                cursor.execute("SELECT value FROM session_state WHERE key = 'task' OR key LIKE 'task:%'")
+                completed_ids: set[str] = set()
+                for t_row in cursor.fetchall():
+                    try:
+                        t_obj = Task.model_validate(json.loads(t_row['value']))
+                        if t_obj.status == 'completed':
+                            completed_ids.add(t_obj.task_id)
+                    except Exception:
+                        continue
+                all_met = all(dep in completed_ids for dep in deps)
+            else:
+                all_met = True
+            initial_status: Literal['in_progress', 'blocked'] = 'in_progress' if all_met else 'blocked'
 
-    task = Task(
-        task_id=task_id,
-        title=title or (existing.title if existing else task_id),
-        status=initial_status,
-        depends_on=deps,
-        manifestation=manifestation,
-        objective=objective or (existing.objective if existing else ''),
-        work_items=items,
-        target_files=target_files if target_files is not None else (existing.target_files if existing else []),
-        verification_baseline=existing.verification_baseline if existing else None,
-        context_breadcrumbs=existing.context_breadcrumbs if existing else [],
-        recommendations=existing.recommendations if existing else [],
-    )
+            items: list[WorkItem] = []
+            if work_items:
+                items = [WorkItem(title=w, done=False) for w in work_items]
+            elif existing and existing.work_items:
+                items = existing.work_items
 
-    save_task(session_id, task, updated_by=agent_id)
-    return task
+            now_iso = datetime.now(UTC).isoformat()
+            manifestation = ManifestationInfo(
+                agent_id=agent_id,
+                harness=harness,
+                claimed_at=now_iso,
+                lease_ttl_minutes=lease_ttl_minutes,
+            )
+
+            task = Task(
+                task_id=task_id,
+                title=title or (existing.title if existing else task_id),
+                status=initial_status,
+                depends_on=deps,
+                manifestation=manifestation,
+                objective=objective or (existing.objective if existing else ''),
+                work_items=items,
+                target_files=target_files if target_files is not None else (existing.target_files if existing else []),
+                verification_baseline=existing.verification_baseline if existing else None,
+                context_breadcrumbs=existing.context_breadcrumbs if existing else [],
+                recommendations=existing.recommendations if existing else [],
+            )
+
+            payload = task.to_json()
+            cursor.execute(
+                """
+                INSERT INTO session_state (key, value, updated_by, updated_at)
+                VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+                ON CONFLICT(key) DO UPDATE SET
+                    value = excluded.value,
+                    updated_by = excluded.updated_by,
+                    updated_at = CURRENT_TIMESTAMP
+                """,
+                (namespaced_key, payload, agent_id),
+            )
+
+            cursor.execute("SELECT value FROM session_state WHERE key = 'task'")
+            def_row = cursor.fetchone()
+            current_default = def_row['value'] if def_row else None
+            if _should_mirror_default(current_default, task):
+                cursor.execute(
+                    """
+                    INSERT INTO session_state (key, value, updated_by, updated_at)
+                    VALUES ('task', ?, ?, CURRENT_TIMESTAMP)
+                    ON CONFLICT(key) DO UPDATE SET
+                        value = excluded.value,
+                        updated_by = excluded.updated_by,
+                        updated_at = CURRENT_TIMESTAMP
+                    """,
+                    (payload, agent_id),
+                )
+
+            conn.execute('COMMIT')
+        except Exception:
+            conn.execute('ROLLBACK')
+            raise
+        else:
+            return task
+    finally:
+        conn.close()
 
 
 def check_item(
@@ -285,15 +425,11 @@ def check_item(
         raise FileNotFoundError(f"No task found matching '{task_id or 'default'}'")
 
     matched = False
-    # If integer (1-based or 0-based)
+    # Strict 1-based indexing when an integer/numeric string is supplied
     if isinstance(item_identifier, int) or (isinstance(item_identifier, str) and item_identifier.isdigit()):
         idx = int(item_identifier)
-        # Check if 1-based index
         if 1 <= idx <= len(task.work_items):
             task.work_items[idx - 1].done = done
-            matched = True
-        elif 0 <= idx < len(task.work_items):
-            task.work_items[idx].done = done
             matched = True
     else:
         # String match by substring / exact match

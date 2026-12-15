@@ -132,6 +132,30 @@ def test_resolve_workspace_dir_mcp_roots(tmp_path, monkeypatch):
     assert paths.resolve_workspace_dir(ctx) == ws_dir.resolve()
 
 
+def test_resolve_workspace_dir_mcp_v2_session_context(tmp_path, monkeypatch):
+    from unittest.mock import MagicMock, create_autospec
+
+    from mcp.server.mcpserver.context import Context
+    from mcp.server.session import ServerSession
+    from mcp.types import ClientCapabilities, InitializeRequestParams, RootsCapability
+
+    monkeypatch.delenv('TUR_PROJECT_DIR', raising=False)
+    tur_ws = tmp_path / 'sdk_v2_ws'
+    tur_ws.mkdir()
+    (tur_ws / '.tur').mkdir()
+    monkeypatch.chdir(tur_ws)
+
+    ctx = create_autospec(Context, instance=True)
+    server_session = create_autospec(ServerSession, instance=True)
+    params = MagicMock(spec=InitializeRequestParams)
+    params.capabilities = ClientCapabilities(roots=RootsCapability())
+    server_session.client_params = params
+    ctx.session = server_session
+
+    # Uses ctx.session cleanly without touching non-existent ctx.connection and falls back to CWD
+    assert paths.resolve_workspace_dir(ctx) == tur_ws.resolve()
+
+
 def test_resolve_workspace_dir_cwd_and_fallback(tmp_path, monkeypatch):
     monkeypatch.delenv('TUR_PROJECT_DIR', raising=False)
 

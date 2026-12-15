@@ -7,7 +7,7 @@ import logging
 import os
 import sys
 import time
-from collections.abc import AsyncIterator, Callable, Iterator
+from collections.abc import AsyncGenerator, Callable, Iterator
 from contextlib import asynccontextmanager
 from typing import Any, Literal, Protocol, cast
 
@@ -16,7 +16,7 @@ import anyio.from_thread
 import anyio.to_thread
 from mcp.server import MCPServer
 from mcp.server.mcpserver.context import Context
-from mcp.types import CreateMessageRequest, CreateMessageRequestParams, SamplingMessage
+from mcp.types import SamplingMessage, TextContent
 
 from tur import __version__
 from tur.compiler import compile_persona
@@ -43,6 +43,7 @@ from tur.session import (
     read_messages_logic,
     read_notes_logic,
     rotate_session_archive,
+    session_db_exists,
     start_session_logic,
     tired_logic,
     write_board_logic,
@@ -53,29 +54,32 @@ ERROR_NO_ACTIVE_SESSION = 'No active session ID found.'
 logger = logging.getLogger('tur.mcp')
 
 
-class _SignalServerConnection(Protocol):
-    """Minimal structural interface for the MCP server connection used by the watcher.
+class _SignalServerSession(Protocol):
+    """Minimal structural interface for the MCP ServerSession used by the signal watcher.
 
-    Replaces ``Any`` for server connection parameters (Russell module: strict
-    type safety). Only the members the EP-0123 watcher actually touches are
-    declared here. In MCP SDK v2, per-request context is accessed via
-    ``ctx.connection`` rather than ``ctx.session``.
+    Declares only the members invoked during reactive signal delivery. Per-request
+    MCP contexts expose the underlying session via ``ctx.session``.
     """
 
     async def send_resource_updated(self, uri: str) -> None: ...
 
-    async def send_request(self, request: Any) -> Any: ...
+    async def create_message(
+        self,
+        messages: list[SamplingMessage],
+        *,
+        max_tokens: int,
+        metadata: dict[str, Any] | None = None,
+    ) -> Any: ...
 
     @property
     def client_params(self) -> Any: ...
 
 
-
 @asynccontextmanager
-async def server_lifespan(server: MCPServer) -> AsyncIterator[dict]:
+async def server_lifespan(server: MCPServer) -> AsyncGenerator[dict]:
     """Lifecycle hook for startup and graceful shutdown.
 
-    Starts the EP-0123 reactive signal watcher as a background task so that newly
+    Starts the reactive signal watcher as a background task so that newly
     inserted signals trigger Tier 1 resource notifications and Tier 2 sampling
     escalations for the lifetime of the server.
     """
@@ -110,25 +114,19 @@ def mcp_contention_guard(as_dict: bool = False) -> Callable[[Callable[..., Any]]
     return lock_contention_guard(on_contention=lambda e: format_contention_error(e, as_dict=as_dict))
 
 
-# --- EP-0123: Reactive Signal Delivery state ---
-# Consolidated delivery state held in a single, explicitly named object rather than
-# scattered module-level globals, per the Golem Containment Protocol. All access goes
-# through documented methods with clear invariants.
+# --- Reactive Signal Delivery state ---
 class SignalDeliveryState:
-    """Consolidated state for EP-0123 Reactive Signal Delivery.
+    """Consolidated state for reactive signal delivery.
 
     Holds all delivery-related state in one place:
       * Subscribers: session_id -> {agent_id: ServerSession}
       * Watch cursor: (session_id, agent_id) -> last watched signal sequence
       * Sampling dispatches: session_id -> list of monotonic timestamps (rate limiter)
       * Sampling depth: (session_id, agent_id) -> anti-cascade depth counter
-
-    Explicit registration/deregistration keeps the lifecycle visible and bounded,
-    avoiding the implicit ambient state the Golem Protocol prohibits.
     """
 
     def __init__(self) -> None:
-        self._subscribers: dict[str, dict[str, Any]] = {}
+        self._subscribers: dict[str, dict[str, _SignalServerSession]] = {}
         self._subscriber_last_seen: dict[tuple[str, str], float] = {}
         self._watch_cursor: dict[tuple[str, str], int] = {}
         self._sampling_dispatches: dict[str, list[float]] = {}
@@ -136,22 +134,25 @@ class SignalDeliveryState:
 
     # --- Subscriber management ---
     def register_subscriber(
-        self, session_id: str, agent_id: str, server_connection: _SignalServerConnection
+        self, session_id: str, agent_id: str, server_session: _SignalServerSession
     ) -> None:
         """Register a live MCP session so the watcher can push notifications to it."""
-        self._subscribers.setdefault(session_id, {})[agent_id] = server_connection
+        self._subscribers.setdefault(session_id, {})[agent_id] = server_session
         self._subscriber_last_seen[(session_id, agent_id)] = time.monotonic()
 
     def unregister_subscriber(self, session_id: str, agent_id: str) -> None:
-        """Drop a subscriber when its session/agent goes away."""
+        """Drop a subscriber and clean up its associated cursor and depth state."""
         agents = self._subscribers.get(session_id)
         if agents:
             agents.pop(agent_id, None)
             if not agents:
                 del self._subscribers[session_id]
+                self._sampling_dispatches.pop(session_id, None)
         self._subscriber_last_seen.pop((session_id, agent_id), None)
+        self._watch_cursor.pop((session_id, agent_id), None)
+        self._sampling_depth.pop((session_id, agent_id), None)
 
-    def iter_subscribers(self) -> Iterator[tuple[str, str, Any]]:
+    def iter_subscribers(self) -> Iterator[tuple[str, str, _SignalServerSession]]:
         """Yield (session_id, agent_id, server_session) for all live subscribers."""
         for session_id in list(self._subscribers.keys()):
             agents = self._subscribers.get(session_id, {})
@@ -163,7 +164,7 @@ class SignalDeliveryState:
         return bool(self._subscribers)
 
     def touch_subscriber(self, session_id: str, agent_id: str) -> None:
-        """Update the last-seen timestamp for a subscriber (called on every signal tool interaction)."""
+        """Update the last-seen timestamp for a subscriber."""
         if (session_id, agent_id) in self._subscriber_last_seen:
             self._subscriber_last_seen[(session_id, agent_id)] = time.monotonic()
 
@@ -174,31 +175,44 @@ class SignalDeliveryState:
     def set_cursor(self, session_id: str, agent_id: str, sequence: int) -> None:
         self._watch_cursor[(session_id, agent_id)] = sequence
 
-    def prune_idle(self, max_sessions: int = 1000, idle_ttl_seconds: float = 300.0) -> None:
-        """Bound subscriber/cursor growth to cap entropy accumulation.
+    def prune_idle(self, max_sessions: int = 1000, idle_ttl_seconds: float | None = None) -> None:
+        """Bound subscriber and cursor growth to prevent unbounded memory accumulation.
 
-        Removes subscribers that have been idle longer than ``idle_ttl_seconds``,
-        and caps the total subscriber count at ``max_sessions`` by dropping the
-        oldest entries. Prevents unbounded memory growth from disconnected or
-        abandoned harnesses.
+        When ``idle_ttl_seconds`` is provided, removes subscribers idle longer than
+        that threshold; by default (``None``) dormant subscribers remain subscribed
+        until explicit unsubscribe or session close. Always caps total subscribers
+        at ``max_sessions`` by dropping the oldest entries.
         """
-        now = time.monotonic()
-        cutoff = now - idle_ttl_seconds
+        if idle_ttl_seconds is not None:
+            now = time.monotonic()
+            cutoff = now - idle_ttl_seconds
+            idle_keys = [
+                key
+                for key, last_seen in list(self._subscriber_last_seen.items())
+                if last_seen < cutoff
+            ]
+            for session_id, agent_id in idle_keys:
+                self.unregister_subscriber(session_id, agent_id)
 
-        # Drop idle subscribers first.
-        idle_keys = [
-            key
-            for key, last_seen in self._subscriber_last_seen.items()
-            if last_seen < cutoff
-        ]
-        for session_id, agent_id in idle_keys:
+        total_subscribers = sum(len(agents) for agents in self._subscribers.values())
+        if total_subscribers > max_sessions:
+            oldest_keys = sorted(self._subscriber_last_seen.items(), key=lambda item: item[1])
+            to_drop = total_subscribers - max_sessions
+            for (session_id, agent_id), _ in oldest_keys[:to_drop]:
+                self.unregister_subscriber(session_id, agent_id)
+
+    def clear_session(self, session_id: str) -> None:
+        """Remove all subscriber, cursor, rate-limit, and depth state for a closed session."""
+        agents = list(self._subscribers.get(session_id, {}).keys())
+        for agent_id in agents:
             self.unregister_subscriber(session_id, agent_id)
-
-        # Then cap total count by insertion order.
-        if len(self._subscribers) > max_sessions:
-            for session_id in list(self._subscribers.keys())[: len(self._subscribers) - max_sessions]:
-                for agent_id in list(self._subscribers.get(session_id, {}).keys()):
-                    self.unregister_subscriber(session_id, agent_id)
+        self._sampling_dispatches.pop(session_id, None)
+        for key in [k for k in self._subscriber_last_seen if k[0] == session_id]:
+            self._subscriber_last_seen.pop(key, None)
+        for key in [k for k in self._watch_cursor if k[0] == session_id]:
+            self._watch_cursor.pop(key, None)
+        for key in [k for k in self._sampling_depth if k[0] == session_id]:
+            self._sampling_depth.pop(key, None)
 
     # --- Rate limiter (Tier 2) ---
     def sampling_rate_allowed(self, session_id: str) -> bool:
@@ -230,6 +244,7 @@ class SignalDeliveryState:
     def clear(self) -> None:
         """Clear all delivery state (used by tests to keep them hermetic)."""
         self._subscribers.clear()
+        self._subscriber_last_seen.clear()
         self._watch_cursor.clear()
         self._sampling_dispatches.clear()
         self._sampling_depth.clear()
@@ -239,9 +254,9 @@ class SignalDeliveryState:
 signal_delivery_state = SignalDeliveryState()
 
 
-def _client_supports_sampling(server_connection: _SignalServerConnection) -> bool:
+def _client_supports_sampling(server_session: _SignalServerSession) -> bool:
     """Capability negotiation: True only if the client advertised sampling: {}."""
-    client_params = getattr(server_connection, 'client_params', None)
+    client_params = getattr(server_session, 'client_params', None)
     if client_params is None:
         return False
     capabilities = getattr(client_params, 'capabilities', None)
@@ -254,7 +269,7 @@ async def _dispatch_tier2_sampling(
     session_id: str,
     agent_id: str,
     urgent_signals: list[SignalRecord],
-    server_connection: _SignalServerConnection,
+    server_session: _SignalServerSession,
 ) -> None:
     """
     Tier 2: conditional MCP Sampling escalation for urgent/delegate signals.
@@ -265,14 +280,14 @@ async def _dispatch_tier2_sampling(
     if signal_delivery_state.sampling_depth(session_id, agent_id) > 0:
         # Anti-cascade: already inside a sampled turn, do not recurse.
         return
-    if not _client_supports_sampling(server_connection):
+    if not _client_supports_sampling(server_session):
         return
     if not signal_delivery_state.sampling_rate_allowed(session_id):
         return
 
     signal_delivery_state.set_sampling_depth(session_id, agent_id, 1)
 
-    lines = [f'🚨 Incoming Urgent Signal (session {session_id})']
+    lines = [f'Incoming Urgent Signal (session {session_id})']
     for sig in urgent_signals[:5]:
         lines.append(
             f"- [{sig.get('type')}] {sig.get('sender')} -> {sig.get('recipient')}: {str(sig.get('content', ''))[:120]}"
@@ -280,84 +295,78 @@ async def _dispatch_tier2_sampling(
     lines.append('\nAcknowledge these signals with ack_messages to clear the alert.')
 
     try:
-        await server_connection.send_request(
-            CreateMessageRequest(
-                params=CreateMessageRequestParams(
-                    messages=[
-                        SamplingMessage(
-                            role='user',
-                            content={'type': 'text', 'text': '\n'.join(lines)},
-                        )
-                    ],
-                    max_tokens=400,
-                    metadata={'X-Tur-Sampling-Depth': '1'},
+        await server_session.create_message(
+            messages=[
+                SamplingMessage(
+                    role='user',
+                    content=TextContent(type='text', text='\n'.join(lines)),
                 )
-            )
+            ],
+            max_tokens=400,
+            metadata={'X-Tur-Sampling-Depth': '1'},
         )
     except Exception as e:
-        # Sampling is best-effort; never fail signal delivery because of it.
-        logger.warning('EP-0123 Tier 2 sampling failed for %s/%s: %s', session_id, agent_id, e)
-    finally:
+        # Sampling is best-effort; never fail signal delivery because of it, and
+        # clear the depth guard so a failed request does not wedge the agent.
         signal_delivery_state.set_sampling_depth(session_id, agent_id, 0)
+        logger.warning('Tier 2 sampling failed for %s/%s: %s', session_id, agent_id, e)
 
 
 async def _watch_once() -> None:
     """
-    Single poll iteration of the EP-0123 signal watcher.
+    Single poll iteration of the reactive signal watcher.
 
-    Advances the per-(session, agent) watch cursor, emits Tier 1 resource
-    notifications for newly arrived signals, and triggers Tier 2 sampling
-    escalation for urgent/delegate signals. Never propagates exceptions.
+    Polls for newly arrived signals off the event loop, emits Tier 1 resource
+    notifications, advances the watch cursor only after Tier 1 delivery succeeds,
+    and triggers Tier 2 sampling escalation for urgent/delegate signals.
     """
     if not signal_delivery_state.has_subscribers():
         return
 
-    for session_id, agent_id, server_connection in signal_delivery_state.iter_subscribers():
+    for session_id, agent_id, server_session in signal_delivery_state.iter_subscribers():
         since_seq = signal_delivery_state.get_cursor(session_id, agent_id)
         try:
-            new_signals = get_signals_since(
-                session_id,
-                agent_id,
-                since_sequence=since_seq,
-                unread_only=True,
-                limit=50,
+            new_signals = await anyio.to_thread.run_sync(
+                functools.partial(
+                    get_signals_since,
+                    session_id,
+                    agent_id,
+                    since_sequence=since_seq,
+                    unread_only=True,
+                    limit=50,
+                )
             )
         except Exception as e:
-            logger.warning('EP-0123 watcher get_signals_since failed for %s/%s: %s', session_id, agent_id, e)
+            logger.warning('Signal watcher get_signals_since failed for %s/%s: %s', session_id, agent_id, e)
             continue
 
         if not new_signals:
             continue
 
-        last_seq = max(int(s.get('sequence', 0)) for s in new_signals)
-        signal_delivery_state.set_cursor(session_id, agent_id, max(since_seq, last_seq))
-
         # Tier 1: ambient resource notification (zero-token state update).
         uri = f'tur://session/{session_id}/signals'
         try:
-            await server_connection.send_resource_updated(uri)
+            await server_session.send_resource_updated(uri)
         except Exception as e:
-            logger.warning(
-                'EP-0123 Tier 1 resource notification failed for %s/%s: %s', session_id, agent_id, e
-            )
+            logger.warning('Tier 1 resource notification failed for %s/%s: %s', session_id, agent_id, e)
+            continue
+
+        last_seq = max(int(s.get('sequence', 0)) for s in new_signals)
+        signal_delivery_state.set_cursor(session_id, agent_id, max(since_seq, last_seq))
+        signal_delivery_state.touch_subscriber(session_id, agent_id)
 
         # Tier 2: urgent/delegate escalation via conditional sampling.
         urgent = [s for s in new_signals if str(s.get('type', '')) in ('urgent', 'delegate')]
         if urgent:
-            await _dispatch_tier2_sampling(session_id, agent_id, urgent, server_connection)
+            await _dispatch_tier2_sampling(session_id, agent_id, urgent, server_session)
 
 
 async def _signal_watcher_loop() -> None:
     """
-    Background watcher for EP-0123 Tier 1 / Tier 2 signal delivery.
+    Background watcher for Tier 1 / Tier 2 reactive signal delivery.
 
-    Polls the signals table for newly arrived signals every second. On each batch:
-      * Advances the per-(session, agent) watch cursor.
-      * Emits notifications/resources/updated for the signals resource (Tier 1).
-      * Triggers conditional MCP Sampling for urgent/delegate signals (Tier 2).
-
-    The loop never propagates exceptions so a transient DB error cannot kill it.
-    Failures are logged as warnings per the Golem Containment Protocol.
+    Polls the signals table for newly arrived signals every second. Failures are
+    logged as warnings so transient DB errors do not terminate the watcher task.
     """
     while True:
         try:
@@ -365,7 +374,7 @@ async def _signal_watcher_loop() -> None:
             signal_delivery_state.prune_idle()
             await _watch_once()
         except Exception as e:
-            logger.warning('EP-0123 watcher loop error: %s', e)
+            logger.warning('Signal watcher loop error: %s', e)
 
 
 @mcp.tool()
@@ -889,6 +898,7 @@ async def sleep(
             return f'Error ending session: {e}'
         with contextlib.suppress(Exception):
             rotate_session_archive(persona_dir)
+        signal_delivery_state.clear_session(resolved_session_id)
         if _active_session_id == resolved_session_id:
             _active_session_id = None
 
@@ -982,7 +992,7 @@ def get_subgraph_context(node_id: str) -> str:
 @mcp.resource('tur://session/{session_id}/signals')
 def read_signals_resource(session_id: str) -> str:
     """
-    EP-0123 Tier 1 resource: exposes the session's signal stream as JSON.
+    Tier 1 resource: exposes the session's signal stream as JSON.
 
     Returns the most recent signals (bounded to 50) for the session as a JSON array.
     The resource is session-scoped: it returns all signals for the session regardless of
@@ -1001,18 +1011,23 @@ def read_signals_resource(session_id: str) -> str:
     # new signals arrive.
     from tur.session import get_db_connection as _gdc
 
+    if not session_db_exists(session_id):
+        return '[]'
+
     conn = _gdc(session_id)
-    cursor = conn.cursor()
-    cursor.execute(
-        """
-        SELECT s.id, s.sequence, s.timestamp, s.sender, s.recipient, s.type, s.content, s.vector_clock
-        FROM signals s
-        ORDER BY s.sequence DESC
-        LIMIT 50
-        """
-    )
-    rows = [dict(r) for r in cursor.fetchall()]
-    conn.close()
+    try:
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            SELECT s.id, s.sequence, s.timestamp, s.sender, s.recipient, s.type, s.content, s.vector_clock
+            FROM signals s
+            ORDER BY s.sequence DESC
+            LIMIT 50
+            """
+        )
+        rows = [dict(r) for r in cursor.fetchall()]
+    finally:
+        conn.close()
     rows.reverse()  # oldest first for readability
     return json.dumps(rows, indent=2, default=str)
 
@@ -1114,9 +1129,10 @@ def send_message(
     Sends an inter-agent message to another manifestation or broadcast to all ('*').
     Enforces a token-bucket rate limiter of 10 messages/minute and attaches Lamport Vector Clocks.
 
-    Registers the calling MCP session as a signal subscriber so the EP-0123 watcher
-    can push Tier 1 resource notifications and Tier 2 sampling escalations to it.
-    Resets the anti-cascade sampling depth for the sender.
+    Registers the calling MCP session as a signal subscriber so the watcher can push
+    Tier 1 resource notifications and Tier 2 sampling escalations to it. Rejects
+    'urgent' or 'delegate' emissions while the sender is inside a sampled turn
+    until incoming alerts are acknowledged via ack_messages.
     """
     sess_id = _active_session_id or get_active_session_id()
     if not sess_id:
@@ -1125,10 +1141,14 @@ def send_message(
     if sender_id and env_agent_id and sender_id != env_agent_id and not sender_id.startswith(env_agent_id + '.'):
         raise ValueError(f"Namespace violation: sender_id '{sender_id}' does not match calling agent '{env_agent_id}'.")
     sender = sender_id or env_agent_id or 'mcp_agent'
+    if type in ('urgent', 'delegate') and signal_delivery_state.sampling_depth(sess_id, sender) > 0:
+        raise ValueError(
+            "Anti-cascade guard: cannot emit 'urgent' or 'delegate' signals while inside a sampled turn. "
+            "Use 'inform' or acknowledge incoming signals with ack_messages first."
+        )
     if ctx is not None:
-        signal_delivery_state.register_subscriber(sess_id, sender, cast(_SignalServerConnection, ctx.connection))
+        signal_delivery_state.register_subscriber(sess_id, sender, cast(_SignalServerSession, ctx.session))
         signal_delivery_state.touch_subscriber(sess_id, sender)
-    signal_delivery_state.reset_sampling_depth(sess_id, sender)
     return message_logic(sess_id, sender, to, content, type, vector_clock=vector_clock)
 
 
@@ -1142,8 +1162,7 @@ def read_messages(
     """
     Retrieves incoming messages directed to the agent or its namespaces with causal partial order delivery.
 
-    Registers the calling MCP session as a signal subscriber for EP-0123 delivery.
-    Resets the anti-cascade sampling depth for the reader.
+    Registers the calling MCP session as a signal subscriber for reactive signal delivery.
     """
     sess_id = _active_session_id or get_active_session_id()
     if not sess_id:
@@ -1153,9 +1172,8 @@ def read_messages(
         raise ValueError(f"Namespace violation: agent_id '{agent_id}' does not match calling agent '{env_agent_id}'.")
     active_agent = agent_id or env_agent_id or 'mcp_agent'
     if ctx is not None:
-        signal_delivery_state.register_subscriber(sess_id, active_agent, cast(_SignalServerConnection, ctx.connection))
+        signal_delivery_state.register_subscriber(sess_id, active_agent, cast(_SignalServerSession, ctx.session))
         signal_delivery_state.touch_subscriber(sess_id, active_agent)
-    signal_delivery_state.reset_sampling_depth(sess_id, active_agent)
     return read_messages_logic(sess_id, active_agent, unread_only, causal_delivery=causal_delivery)
 
 
@@ -1168,7 +1186,7 @@ def ack_messages(
     """
     Acknowledges messages by marking them as read.
 
-    Resets the EP-0123 anti-cascade sampling depth for the acknowledging agent so that
+    Resets the anti-cascade sampling depth for the acknowledging agent so that
     future urgent/delegate signals may once again trigger Tier 2 sampling.
     """
     sess_id = _active_session_id or get_active_session_id()
@@ -1179,7 +1197,7 @@ def ack_messages(
         raise ValueError(f"Namespace violation: agent_id '{agent_id}' does not match calling agent '{env_agent_id}'.")
     active_agent = agent_id or env_agent_id or 'mcp_agent'
     if ctx is not None:
-        signal_delivery_state.register_subscriber(sess_id, active_agent, cast(_SignalServerConnection, ctx.connection))
+        signal_delivery_state.register_subscriber(sess_id, active_agent, cast(_SignalServerSession, ctx.session))
         signal_delivery_state.touch_subscriber(sess_id, active_agent)
     if not message_ids:
         return 'No message IDs provided.'
@@ -1194,12 +1212,11 @@ def signal_subscribe(
     ctx: Context | None = None,
 ) -> str:
     """
-    EP-0123: Explicitly subscribe this MCP session to reactive signal delivery.
+    Explicitly subscribe this MCP session to reactive signal delivery.
 
     Registers the calling agent (or ``TUR_AGENT_ID``) as a signal subscriber so the
     background watcher can push Tier 1 resource notifications and Tier 2 sampling
-    escalations to it. Subscription is an explicit act rather than a side-effect of
-    calling a signal tool.
+    escalations to it.
 
     Args:
         agent_id: Optional agent ID to subscribe (defaults to ``TUR_AGENT_ID`` or
@@ -1215,7 +1232,7 @@ def signal_subscribe(
     active_agent = agent_id or env_agent_id or 'mcp_agent'
     if ctx is None:
         raise ValueError('signal_subscribe requires a live MCP context (ctx).')
-    signal_delivery_state.register_subscriber(sess_id, active_agent, cast(_SignalServerConnection, ctx.connection))
+    signal_delivery_state.register_subscriber(sess_id, active_agent, cast(_SignalServerSession, ctx.session))
     signal_delivery_state.touch_subscriber(sess_id, active_agent)
     return f'Subscribed {active_agent} to signal delivery in session {sess_id}.'
 
@@ -1226,7 +1243,7 @@ def signal_unsubscribe(
     ctx: Context | None = None,
 ) -> str:
     """
-    EP-0123: Unsubscribe this MCP session from reactive signal delivery.
+    Unsubscribe this MCP session from reactive signal delivery.
 
     Removes the calling agent's subscriber registration so the watcher stops pushing
     notifications for it.

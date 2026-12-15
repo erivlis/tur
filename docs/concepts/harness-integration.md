@@ -93,10 +93,11 @@ This preserves strict cryptographic integrity, guarantees state symmetry, and en
 
 ---
 
-## 4. Reactive Signal Delivery (`tur-adm signal`, EP-0123)
+## 4. Reactive Signal Delivery (MCP Resource & Conditional Sampling)
 
-Tur can push **reactive signal notifications** to your Harness without requiring polling loops or human intervention.
-This lets Manifestation B react the moment Manifestation A sends it an `urgent` or `delegate` signal.
+Tur can push **reactive signal notifications** to your Harness over a live MCP session without requiring polling loops
+or human intervention. This lets Manifestation B react the moment Manifestation A sends it an `urgent` or `delegate`
+signal.
 
 **Two-tier delivery:**
 
@@ -107,48 +108,25 @@ This lets Manifestation B react the moment Manifestation A sends it an `urgent` 
   `sampling/createMessage` (capped at 400 tokens, 2/min/session) to interrupt the Harness, guarded by an anti-cascade
   depth header to prevent ping-pong loops.
 
-**Explicit subscription (required):**
-```shell
-# Subscribe this agent/manifestation to reactive signal delivery
-tur-adm signal subscribe <agent-id>
+**Explicit subscription (over live MCP session):**
 
-# Unsubscribe to stop push notifications
-tur-adm signal unsubscribe <agent-id>
-```
-
-Calling `tur message send`/`read`/`ack` also registers the calling MCP session as a subscriber when a live MCP context is
-available, but `tur-adm signal subscribe` lets any Harness opt in without first invoking a signal tool.
+Call the `signal_subscribe(agent_id=...)` MCP tool to opt into push notifications on the active MCP connection, and
+`signal_unsubscribe(agent_id=...)` to stop receiving them. Calling `send_message`, `read_messages`, or `ack_messages`
+over MCP also refreshes the active session subscription.
 
 **Harness integration prompt fragment:**
 ```markdown
 # Tur Reactive Signal Delivery
 
-You are integrated with Tur's Reactive Signal Delivery (EP-0123). When you receive an MCP
-notifications/resources/updated event on tur://session/{session_id}/signals, call `tur message read` to fetch new
-signals and act on any `urgent` or `delegate` types immediately. Do not poll — react to the resource update.
+You are integrated with Tur's Reactive Signal Delivery. When you receive an MCP
+notifications/resources/updated event on tur://session/{session_id}/signals, call `read_messages` (or `tur message read`)
+to fetch new signals and act on any `urgent` or `delegate` types immediately. Do not poll — react to the resource update.
 ```
 
 **Known limitations:**
 * Rate limiting and anti-cascade guards are **per-process**, not global across Distributed Manifestations.
 * The `tur://session/{session_id}/signals` resource is session-scoped; filter by recipient locally.
 * Anti-cascade blocks delegation chains (A→B urgent prevents B→C urgent in the same sampled turn).
-
----
-
-## 5. The Pure-Function Delegation Protocol (Keyless & Offline Inference)
-
-When running cognitive commands like `tur introspect`, `tur sleep`, or `tur learn` in environments without local API keys (`GEMINI_API_KEY`), Tur triggers the **Pure-Function Delegation Protocol**:
-
-1. **Standardized Delegation Request**: Tur prints a structured markdown block (e.g. `# TUR DELEGATION: Ontological Concept Extraction Request` or `# TUR DELEGATION: Session Epilogue & Memory Extraction Request`) containing the task instructions, input data, target JSON schema, and execution contract.
-2. **Subagent Execution Recommendation**: For complex extractions or large session logs, the Harness is advised to delegate the deduction to an isolated subagent to preserve clean context and prevent noise pollution.
-3. **Strict Boundary Invariant**: The external Harness **MUST NEVER** create or edit files directly inside the `.tur/` directory.
-4. **Deterministic Ingestion Loop**: The Harness computes a pure JSON payload matching the target schema and feeds it back into Tur via the CLI:
-   - Single commit: `tur introspect --commit '<JSON_PAYLOAD>'` or `tur sleep --commit '<JSON_PAYLOAD>'`
-   - Multi-chunk flags: `tur sleep --commit '<CHUNK_1>' --commit '<CHUNK_2>'`
-   - File globs: `tur sleep --commit 'chunks/*.json'`
-   - Streaming NDJSON: Newline-delimited JSON payloads.
-
-This preserves strict cryptographic integrity, guarantees state symmetry, and ensures Tur remains 100% operational in keyless, sandboxed, or enterprise agent environments.
 
 ---
 

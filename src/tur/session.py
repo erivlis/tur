@@ -529,13 +529,23 @@ def db_retry(max_retries: int = 5, initial_delay: float = 0.05, backoff_factor: 
     return decorator
 
 
-def get_session_db(session_id: str) -> Path:
-    """Resolves and returns the path to the SQLite session database, ensuring parent dirs exist."""
+def get_session_db_path(session_id: str) -> Path:
+    """Resolves the SQLite session database path without creating directories."""
     validate_session_id(session_id)
     ws = resolve_workspace_dir() or Path.cwd()
-    db_dir = ws / '.tur' / 'sessions' / session_id
-    db_dir.mkdir(parents=True, exist_ok=True)
-    return db_dir / 'session.db'
+    return ws / '.tur' / 'sessions' / session_id / 'session.db'
+
+
+def session_db_exists(session_id: str) -> bool:
+    """Returns True if the SQLite database for ``session_id`` already exists on disk."""
+    return get_session_db_path(session_id).is_file()
+
+
+def get_session_db(session_id: str) -> Path:
+    """Resolves and returns the path to the SQLite session database, ensuring parent dirs exist."""
+    db_path = get_session_db_path(session_id)
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    return db_path
 
 
 def get_db_connection(session_id: str) -> sqlite3.Connection:
@@ -1128,38 +1138,41 @@ def get_signals_since(
     if limit < 1 or limit > 500:
         raise ValueError(f"limit must be between 1 and 500, got {limit}")
 
-    conn = get_db_connection(session_id)
-    cursor = conn.cursor()
+    if not session_db_exists(session_id):
+        return []
 
-    query = """
+    conn = get_db_connection(session_id)
+    try:
+        cursor = conn.cursor()
+
+        query = """
             SELECT s.id, s.sequence, s.timestamp, s.sender, s.recipient, s.type, s.content, s.vector_clock
             FROM signals s
             WHERE s.sequence > :since_sequence
               AND (s.recipient = :agent_id OR s.recipient = '*' OR s.recipient LIKE :sub_pattern)
-    """
-    params: dict[str, Any] = {
-        'since_sequence': since_sequence,
-        'agent_id': agent_id,
-        'sub_pattern': f'{agent_id}.%',
-    }
-
-    if unread_only:
-        query += """
-            AND NOT EXISTS (
-                SELECT 1 FROM signal_reads r
-                WHERE r.signal_id = s.id AND r.agent_id = :agent_id
-            )
         """
+        params: dict[str, Any] = {
+            'since_sequence': since_sequence,
+            'agent_id': agent_id,
+            'sub_pattern': f'{agent_id}.%',
+        }
 
-    query += ' ORDER BY s.sequence ASC LIMIT :limit'
-    params['limit'] = limit
+        if unread_only:
+            query += """
+                AND NOT EXISTS (
+                    SELECT 1 FROM signal_reads r
+                    WHERE r.signal_id = s.id AND r.agent_id = :agent_id
+                )
+            """
 
-    cursor.execute(query, params)
-    rows = cursor.fetchall()
-    results = [dict(row) for row in rows]
+        query += ' ORDER BY s.sequence ASC LIMIT :limit'
+        params['limit'] = limit
 
-    conn.close()
-    return results
+        cursor.execute(query, params)
+        rows = cursor.fetchall()
+        return cast(list[SignalRecord], [dict(row) for row in rows])
+    finally:
+        conn.close()
 
 
 @db_retry()

@@ -167,19 +167,21 @@ def resolve_workspace_dir(ctx: Any | None = None) -> Path | None:
         if p.exists() and p.is_dir():
             return p
 
-    # 2. MCP Client Roots (MCP SDK v1: ctx.roots / ctx.session.roots; v2: async roots/list request)
+    # 2. MCP Client Roots (ctx.roots / ctx.session.roots; SDK v2 requires async session.list_roots())
     if ctx is not None:
         roots = getattr(ctx, 'roots', None)
-        if not roots and hasattr(ctx, 'connection'):
-            # MCP SDK v2: roots capability is advertised but the roots list requires
-            # an async roots/list request, which cannot be made from this sync context.
-            # Fall through to CWD resolution instead.
-            caps = getattr(ctx.connection, 'client_params', None)
-            if caps is not None:
-                roots_caps = getattr(caps, 'capabilities', None)
-                if roots_caps is not None and getattr(roots_caps, 'roots', None) is not None:
-                    # Roots capability advertised but list unavailable synchronously.
-                    pass
+        if not roots and hasattr(ctx, 'session'):
+            session_obj = getattr(ctx, 'session', None)
+            roots = getattr(session_obj, 'roots', None)
+            if not roots and session_obj is not None:
+                # MCP SDK v2: roots capability is advertised on session.client_params,
+                # while fetching the list requires an async roots/list request unavailable
+                # in this synchronous resolver. Fall through to CWD resolution instead.
+                caps = getattr(session_obj, 'client_params', None)
+                if caps is not None:
+                    roots_caps = getattr(caps, 'capabilities', None)
+                    if roots_caps is not None and getattr(roots_caps, 'roots', None) is not None:
+                        pass
         if roots and isinstance(roots, list) and len(roots) > 0:
             root_item = roots[0]
             root_uri = getattr(root_item, 'uri', root_item)

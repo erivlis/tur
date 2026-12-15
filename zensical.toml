@@ -46,6 +46,7 @@ nav = [
         "proposals/EP-0003-policy-vs-mechanism.md",
         "proposals/EP-0004-command-grammar-and-semantics.md",
         "proposals/EP-0005-canonical-ontological-lexicon-and-rosetta-stone.md",
+        "proposals/EP-0050-independent-verification-and-release-gates.md",
         "proposals/EP-0100-aleph-server.md",
         "proposals/EP-0101-llm-agnosticism.md",
         "proposals/EP-0102-orchestration-engine.md",
@@ -98,23 +99,10 @@ nav = [
         "proposals/EP-0149-hierarchical-command-taxonomy-and-subsystem-grammar.md",
         "proposals/EP-0150-adversarial-chaos-engineering-and-swarm-stress-fuzzing.md",
         "proposals/EP-0151-distributed-manifestation-architecture.md",
-        "proposals/EP-0152-sovereign-note-based-dreaming-and-session-lifecycle.md"
+        "proposals/EP-0152-sovereign-note-based-dreaming-and-session-lifecycle.md",
+        "proposals/EP-0153-interactive-jtms-dilemma-resolution-and-epistemic-telemetry.md"
     ] },
-    { "Audits & Reviews" = [
-        "reviews/REV-0001-council-audit-report.md",
-        "reviews/REV-0002-EP-0113-review-report.md",
-        "reviews/REV-0003-EP-0122-council-review.md",
-        "reviews/REV-0004-canonical-ontology-and-skill-overhaul.md",
-        "reviews/REV-0005-layer-1-substrate-hardening-review.md",
-        "reviews/REV-0006-substrate-hardening-implementation-audit.md",
-        "reviews/REV-0007-EP-0144-council-review.md",
-        "reviews/REV-0008-EP-0152-council-review.md",
-        "reviews/REV-0009-EP-0125-council-review.md",
-        "reviews/REV-0010-EP-0123-council-review.md",
-        "reviews/REV-0011-EP-0151-council-review.md",
-        "reviews/REV-0012-EP-0139-council-review.md",
-        "reviews/REV-0013-EP-0138-council-review.md"
-    ] },
+    { "Audits & Reviews" = "reviews/index.md" },
     { "Philosophical Essays" = [
         "essays/index.md",
         { "Core Chronology" = [

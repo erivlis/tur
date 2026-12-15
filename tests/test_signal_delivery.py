@@ -6,17 +6,21 @@ registry used by the background watcher.
 """
 
 import asyncio
-import contextlib
 import json
-import time
+import logging
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, create_autospec
 
 import pytest
 import yaml
+from mcp.server.mcpserver.context import Context
+from mcp.server.session import ServerSession
+from mcp.types import ClientCapabilities, InitializeRequestParams, SamplingCapability
+from typer.testing import CliRunner
 
 import tur.mcp_server as mcp_server
 from tur import session
+from tur.cli.admin import app as admin_app
 
 
 @pytest.fixture
@@ -160,18 +164,27 @@ def test_sampling_rate_allowed_limit():
 # ---------------------------------------------------------------------------
 
 def _make_server_session(sampling=None):
-    session_mock = MagicMock()
-    caps = MagicMock()
-    caps.sampling = sampling
-    client_params = MagicMock()
+    """Build a live-signature ServerSession double matching MCP SDK v2."""
+    session_mock = create_autospec(ServerSession, instance=True)
+    caps = ClientCapabilities(sampling=sampling)
+    client_params = MagicMock(spec=InitializeRequestParams)
     client_params.capabilities = caps
     session_mock.client_params = client_params
+    session_mock.send_resource_updated = AsyncMock(return_value=None)
+    session_mock.create_message = AsyncMock(return_value=MagicMock())
     return session_mock
+
+
+def _make_mcp_context(sampling=None):
+    """Build a live-signature Context double whose .session is an autospecced ServerSession."""
+    ctx = create_autospec(Context, instance=True)
+    ctx.session = _make_server_session(sampling=sampling)
+    return ctx
 
 
 def test_client_supports_sampling_true_when_advertised():
     _reset_signal_state()
-    sess = _make_server_session(sampling=MagicMock())
+    sess = _make_server_session(sampling=SamplingCapability())
     assert mcp_server._client_supports_sampling(sess) is True
 
 
@@ -183,7 +196,7 @@ def test_client_supports_sampling_false_when_not_advertised():
 
 def test_client_supports_sampling_false_when_no_client_params():
     _reset_signal_state()
-    sess = MagicMock()
+    sess = create_autospec(ServerSession, instance=True)
     sess.client_params = None
     assert mcp_server._client_supports_sampling(sess) is False
 
@@ -192,68 +205,109 @@ def test_client_supports_sampling_false_when_no_client_params():
 # Tier 2 dispatch
 # ---------------------------------------------------------------------------
 
-@pytest.mark.asyncio
-async def test_dispatch_tier2_sampling_calls_create_message():
-    _reset_signal_state()
-    server_session = _make_server_session(sampling=MagicMock())
-    server_session.send_request = AsyncMock(return_value=MagicMock())
 
-    urgent = [
+@pytest.mark.asyncio
+async def test_dispatch_tier2_sampling_calls_create_message(caplog):
+    _reset_signal_state()
+    server_session = _make_server_session(sampling=SamplingCapability())
+
+    urgent: list[session.SignalRecord] = [
         {
             'id': 'sig_1',
             'sequence': 5,
+            'timestamp': '2026-01-01T00:00:00',
             'type': 'urgent',
             'sender': 'agent_A',
             'recipient': 'agent_B',
             'content': 'halt all operations',
+            'vector_clock': '{}',
         }
     ]
 
-    await mcp_server._dispatch_tier2_sampling(
-        'sess_t2', 'agent_B', urgent, server_session
-    )
+    with caplog.at_level(logging.WARNING, logger='tur.mcp'):
+        await mcp_server._dispatch_tier2_sampling('sess_t2', 'agent_B', urgent, server_session)
 
-    server_session.send_request.assert_called_once()
-    call_args = server_session.send_request.call_args
-    req = call_args.args[0]
-    assert req.method == 'sampling/createMessage'
-    assert req.params.max_tokens == 400
-    assert req.params.metadata == {'X-Tur-Sampling-Depth': '1'}
+    assert not caplog.records
+    server_session.create_message.assert_awaited_once()
+    kwargs = server_session.create_message.call_args.kwargs
+    assert kwargs['max_tokens'] == 400
+    assert kwargs['metadata'] == {'X-Tur-Sampling-Depth': '1'}
+    assert len(kwargs['messages']) == 1
+    assert kwargs['messages'][0].role == 'user'
+    assert 'halt all operations' in kwargs['messages'][0].content.text
+    # Depth remains 1 until acknowledged via ack_messages
+    assert mcp_server.signal_delivery_state.sampling_depth('sess_t2', 'agent_B') == 1
+
+
+@pytest.mark.asyncio
+async def test_dispatch_tier2_resets_depth_on_failure(caplog):
+    _reset_signal_state()
+    server_session = _make_server_session(sampling=SamplingCapability())
+    server_session.create_message = AsyncMock(side_effect=RuntimeError('client disconnected'))
+
+    urgent: list[session.SignalRecord] = [
+        {
+            'id': 'sig_err',
+            'sequence': 1,
+            'timestamp': '2026-01-01T00:00:00',
+            'type': 'urgent',
+            'sender': 'agent_A',
+            'recipient': 'agent_B',
+            'content': 'alert',
+            'vector_clock': '{}',
+        }
+    ]
+
+    with caplog.at_level(logging.WARNING, logger='tur.mcp'):
+        await mcp_server._dispatch_tier2_sampling('sess_t2', 'agent_B', urgent, server_session)
+
+    assert any('Tier 2 sampling failed' in r.message for r in caplog.records)
+    assert mcp_server.signal_delivery_state.sampling_depth('sess_t2', 'agent_B') == 0
 
 
 @pytest.mark.asyncio
 async def test_dispatch_tier2_blocked_by_depth_anti_cascade():
     _reset_signal_state()
-    server_session = _make_server_session(sampling=MagicMock())
-    server_session.send_request = MagicMock()
+    server_session = _make_server_session(sampling=SamplingCapability())
 
     # Simulate already inside a sampled turn
     mcp_server.signal_delivery_state.set_sampling_depth('sess_t2', 'agent_B', 1)
 
-    urgent = [
-        {'id': 'sig_1', 'sequence': 1, 'type': 'urgent', 'sender': 'agent_A',
-         'recipient': 'agent_B', 'content': 'x'}
+    urgent: list[session.SignalRecord] = [
+        {
+            'id': 'sig_1',
+            'sequence': 1,
+            'timestamp': '2026-01-01T00:00:00',
+            'type': 'urgent',
+            'sender': 'agent_A',
+            'recipient': 'agent_B',
+            'content': 'x',
+            'vector_clock': '{}',
+        }
     ]
-    await mcp_server._dispatch_tier2_sampling(
-        'sess_t2', 'agent_B', urgent, server_session
-    )
-    server_session.send_request.assert_not_called()
+    await mcp_server._dispatch_tier2_sampling('sess_t2', 'agent_B', urgent, server_session)
+    server_session.create_message.assert_not_called()
 
 
 @pytest.mark.asyncio
 async def test_dispatch_tier2_blocked_without_sampling_capability():
     _reset_signal_state()
     server_session = _make_server_session(sampling=None)
-    server_session.send_request = MagicMock()
 
-    urgent = [
-        {'id': 'sig_1', 'sequence': 1, 'type': 'urgent', 'sender': 'agent_A',
-         'recipient': 'agent_B', 'content': 'x'}
+    urgent: list[session.SignalRecord] = [
+        {
+            'id': 'sig_1',
+            'sequence': 1,
+            'timestamp': '2026-01-01T00:00:00',
+            'type': 'urgent',
+            'sender': 'agent_A',
+            'recipient': 'agent_B',
+            'content': 'x',
+            'vector_clock': '{}',
+        }
     ]
-    await mcp_server._dispatch_tier2_sampling(
-        'sess_t2', 'agent_B', urgent, server_session
-    )
-    server_session.send_request.assert_not_called()
+    await mcp_server._dispatch_tier2_sampling('sess_t2', 'agent_B', urgent, server_session)
+    server_session.create_message.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
@@ -295,12 +349,11 @@ def test_read_signals_resource_returns_json(signal_workspace):
 # ---------------------------------------------------------------------------
 
 @pytest.mark.asyncio
-async def test_watcher_emits_resource_notification(monkeypatch):
+async def test_watcher_emits_resource_notification(monkeypatch, caplog):
     _reset_signal_state()
     session_id = 'sess_watch'
 
-    fake_session = MagicMock()
-    fake_session.send_resource_updated = MagicMock()
+    fake_session = _make_server_session(sampling=None)
     mcp_server.signal_delivery_state.register_subscriber(session_id, 'agent_B', fake_session)
 
     captured = {}
@@ -323,21 +376,21 @@ async def test_watcher_emits_resource_notification(monkeypatch):
 
     monkeypatch.setattr(mcp_server, 'get_signals_since', fake_get_signals_since)
 
-    await mcp_server._watch_once()
+    with caplog.at_level(logging.WARNING, logger='tur.mcp'):
+        await mcp_server._watch_once()
 
+    assert not caplog.records
     assert captured.get('called') is True
     assert captured['since_sequence'] == 0
-    fake_session.send_resource_updated.assert_called_once()
-    assert fake_session.send_resource_updated.call_args[0][0] == f'tur://session/{session_id}/signals'
+    fake_session.send_resource_updated.assert_awaited_once_with(f'tur://session/{session_id}/signals')
 
 
 @pytest.mark.asyncio
-async def test_watcher_advances_cursor_on_second_pass(monkeypatch):
+async def test_watcher_advances_cursor_on_second_pass(monkeypatch, caplog):
     _reset_signal_state()
     session_id = 'sess_watch_cursor'
 
-    fake_session = MagicMock()
-    fake_session.send_resource_updated = MagicMock()
+    fake_session = _make_server_session(sampling=None)
     mcp_server.signal_delivery_state.register_subscriber(session_id, 'agent_B', fake_session)
 
     calls = []
@@ -361,20 +414,52 @@ async def test_watcher_advances_cursor_on_second_pass(monkeypatch):
 
     monkeypatch.setattr(mcp_server, 'get_signals_since', fake_get_signals_since)
 
-    await mcp_server._watch_once()
-    await mcp_server._watch_once()
+    with caplog.at_level(logging.WARNING, logger='tur.mcp'):
+        await mcp_server._watch_once()
+        await mcp_server._watch_once()
 
+    assert not caplog.records
     assert calls == [0, 3]  # cursor advanced to 3 after the first pass
 
 
 @pytest.mark.asyncio
-async def test_watcher_triggers_tier2_for_urgent(monkeypatch):
+async def test_watcher_does_not_advance_cursor_when_delivery_fails(monkeypatch, caplog):
+    _reset_signal_state()
+    session_id = 'sess_watch_retry'
+
+    fake_session = _make_server_session(sampling=None)
+    fake_session.send_resource_updated = AsyncMock(side_effect=RuntimeError('transient transport error'))
+    mcp_server.signal_delivery_state.register_subscriber(session_id, 'agent_B', fake_session)
+
+    def fake_get_signals_since(sid, agent_id, since_sequence=0, unread_only=True, limit=50):
+        return [
+            {
+                'id': 'sig_retry',
+                'sequence': 7,
+                'timestamp': '2026-01-01T00:00:00',
+                'sender': 'agent_A',
+                'recipient': 'agent_B',
+                'type': 'inform',
+                'content': 'retry me',
+                'vector_clock': {},
+            }
+        ]
+
+    monkeypatch.setattr(mcp_server, 'get_signals_since', fake_get_signals_since)
+
+    with caplog.at_level(logging.WARNING, logger='tur.mcp'):
+        await mcp_server._watch_once()
+
+    assert any('Tier 1 resource notification failed' in r.message for r in caplog.records)
+    assert mcp_server.signal_delivery_state.get_cursor(session_id, 'agent_B') == 0
+
+
+@pytest.mark.asyncio
+async def test_watcher_triggers_tier2_for_urgent(monkeypatch, caplog):
     _reset_signal_state()
     session_id = 'sess_watch_t2'
 
-    fake_session = _make_server_session(sampling=MagicMock())
-    fake_session.send_request = AsyncMock(return_value=MagicMock())
-    fake_session.send_resource_updated = MagicMock()
+    fake_session = _make_server_session(sampling=SamplingCapability())
     mcp_server.signal_delivery_state.register_subscriber(session_id, 'agent_B', fake_session)
 
     def fake_get_signals_since(sid, agent_id, since_sequence=0, unread_only=True, limit=50):
@@ -393,23 +478,25 @@ async def test_watcher_triggers_tier2_for_urgent(monkeypatch):
 
     monkeypatch.setattr(mcp_server, 'get_signals_since', fake_get_signals_since)
 
-    await mcp_server._watch_once()
+    with caplog.at_level(logging.WARNING, logger='tur.mcp'):
+        await mcp_server._watch_once()
 
-    fake_session.send_request.assert_called_once()
-    call_args = fake_session.send_request.call_args
-    req = call_args.args[0]
-    assert req.method == 'sampling/createMessage'
-    assert req.params.max_tokens == 400
-    assert req.params.metadata == {'X-Tur-Sampling-Depth': '1'}
+    assert not caplog.records
+    fake_session.send_resource_updated.assert_awaited_once_with(f'tur://session/{session_id}/signals')
+    fake_session.create_message.assert_awaited_once()
+    kwargs = fake_session.create_message.call_args.kwargs
+    assert kwargs['max_tokens'] == 400
+    assert kwargs['metadata'] == {'X-Tur-Sampling-Depth': '1'}
 
 
 # ---------------------------------------------------------------------------
 # P2: Watcher integration test against real SQLite DB
 # ---------------------------------------------------------------------------
 
+
 @pytest.mark.asyncio
-async def test_watcher_integration_real_db(signal_workspace):
-    """End-to-end: real signal insert -> watcher _watch_once -> resource notification."""
+async def test_watcher_integration_real_db(signal_workspace, caplog):
+    """End-to-end: real signal insert -> watcher _watch_once -> resource notification + Tier 2."""
     _reset_signal_state()
     _, _ = signal_workspace
     session_id = 'sess_watch_integration'
@@ -421,28 +508,23 @@ async def test_watcher_integration_real_db(signal_workspace):
         session_id, sender='agent_A', recipient='agent_B', content='integration ping', type_='urgent'
     )
 
-    # Register a fake subscriber for agent_B
-    fake_session = MagicMock()
-    fake_session.send_resource_updated = MagicMock()
-    fake_session.send_request = AsyncMock(return_value=MagicMock())
+    # Register an autospecced subscriber for agent_B with sampling capability
+    fake_session = _make_server_session(sampling=SamplingCapability())
     mcp_server.signal_delivery_state.register_subscriber(session_id, 'agent_B', fake_session)
 
-    # Monkeypatch get_signals_since to use the real DB (not mocked)
-    # _watch_once calls mcp_server.get_signals_since which is the real function
-    # since we didn't monkeypatch it.
+    with caplog.at_level(logging.WARNING, logger='tur.mcp'):
+        await mcp_server._watch_once()
 
-    await mcp_server._watch_once()
+    assert not caplog.records
 
     # Tier 1: resource notification should have been emitted
-    fake_session.send_resource_updated.assert_called_once()
-    assert fake_session.send_resource_updated.call_args[0][0] == f'tur://session/{session_id}/signals'
+    fake_session.send_resource_updated.assert_awaited_once_with(f'tur://session/{session_id}/signals')
 
-    # Tier 2: urgent signal should trigger sampling
-    fake_session.send_request.assert_called_once()
-    call_args = fake_session.send_request.call_args
-    req = call_args.args[0]
-    assert req.method == 'sampling/createMessage'
-    assert req.params.max_tokens == 400
+    # Tier 2: urgent signal should trigger sampling via create_message
+    fake_session.create_message.assert_awaited_once()
+    kwargs = fake_session.create_message.call_args.kwargs
+    assert kwargs['max_tokens'] == 400
+    assert kwargs['metadata'] == {'X-Tur-Sampling-Depth': '1'}
 
     # Verify cursor advanced
     cursor = mcp_server.signal_delivery_state.get_cursor(session_id, 'agent_B')
@@ -452,6 +534,7 @@ async def test_watcher_integration_real_db(signal_workspace):
 # ---------------------------------------------------------------------------
 # P2: Concurrency test for rate limiter and depth guard
 # ---------------------------------------------------------------------------
+
 
 @pytest.mark.asyncio
 async def test_sampling_rate_limiter_concurrency():
@@ -487,22 +570,24 @@ async def test_anti_cascade_depth_concurrency():
         await release.wait()
         return MagicMock()
 
-    server_session = _make_server_session(sampling=MagicMock())
-    server_session.send_request = AsyncMock(side_effect=suspend_side_effect)
+    server_session = _make_server_session(sampling=SamplingCapability())
+    server_session.create_message = AsyncMock(side_effect=suspend_side_effect)
 
     dispatch_count = 0
     lock = asyncio.Lock()
 
     async def try_dispatch():
         nonlocal dispatch_count
-        urgent = [
+        urgent: list[session.SignalRecord] = [
             {
                 'id': 'sig_c',
                 'sequence': 1,
+                'timestamp': '2026-01-01T00:00:00',
                 'type': 'urgent',
                 'sender': 'agent_A',
                 'recipient': agent_id,
                 'content': 'concurrent urgent',
+                'vector_clock': '{}',
             }
         ]
         await mcp_server._dispatch_tier2_sampling(session_id, agent_id, urgent, server_session)
@@ -513,12 +598,106 @@ async def test_anti_cascade_depth_concurrency():
     tasks = [asyncio.create_task(try_dispatch()) for _ in range(5)]
     await asyncio.sleep(0.05)  # let coroutines start and hit the suspending mock
 
-    # Only 1 dispatch should have reached send_request (the others blocked by depth guard)
-    assert server_session.send_request.call_count == 1
+    # Only 1 dispatch should have reached create_message (the others blocked by depth guard)
+    assert server_session.create_message.call_count == 1
 
     # Release the suspended call and let everything complete
     release.set()
     await asyncio.gather(*tasks)
 
     assert dispatch_count == 5  # All 5 coroutines completed
-    server_session.send_request.assert_called_once()
+    server_session.create_message.assert_awaited_once()
+
+
+# ---------------------------------------------------------------------------
+# MCP SDK v2 live-signature contracts, anti-cascade lifecycle, and isolation
+# ---------------------------------------------------------------------------
+
+
+def test_mcp_signal_tools_use_ctx_session_and_anti_cascade_guard(signal_workspace, monkeypatch):
+    """Live-signature Context autospec enforces ctx.session (not ctx.connection) and anti-cascade guard."""
+    _reset_signal_state()
+    _, _ = signal_workspace
+    session_id = 'sess_live_contract'
+    _start_agents(session_id)
+    monkeypatch.setattr(mcp_server, '_active_session_id', session_id)
+
+    ctx_b = _make_mcp_context(sampling=SamplingCapability())
+    sub_msg = mcp_server.signal_subscribe(agent_id='agent_B', ctx=ctx_b)
+    assert 'Subscribed agent_B' in sub_msg
+    assert mcp_server.signal_delivery_state._subscribers[session_id]['agent_B'] is ctx_b.session
+
+    # Simulate agent_B inside a sampled turn
+    mcp_server.signal_delivery_state.set_sampling_depth(session_id, 'agent_B', 1)
+
+    # Urgent and delegate emissions must be blocked while sampling_depth > 0
+    with pytest.raises(ValueError, match='Anti-cascade guard'):
+        mcp_server.send_message(to='agent_A', content='ping back', type='urgent', sender_id='agent_B', ctx=ctx_b)
+    with pytest.raises(ValueError, match='Anti-cascade guard'):
+        mcp_server.send_message(to='agent_A', content='delegate back', type='delegate', sender_id='agent_B', ctx=ctx_b)
+
+    # Non-urgent inform still allowed, and does NOT reset sampling depth
+    mcp_server.send_message(to='agent_A', content='status update', type='inform', sender_id='agent_B', ctx=ctx_b)
+    assert mcp_server.signal_delivery_state.sampling_depth(session_id, 'agent_B') == 1
+
+    # Reading messages does NOT reset sampling depth either
+    sig_id = session.signal_logic(
+        session_id, sender='agent_A', recipient='agent_B', content='urgent alert', type_='urgent'
+    )
+    msgs = mcp_server.read_messages(agent_id='agent_B', ctx=ctx_b)
+    assert len(msgs) == 1
+    assert mcp_server.signal_delivery_state.sampling_depth(session_id, 'agent_B') == 1
+
+    # Explicit ack_messages clears depth, re-enabling urgent emissions
+    mcp_server.ack_messages(agent_id='agent_B', message_ids=[sig_id], ctx=ctx_b)
+    assert mcp_server.signal_delivery_state.sampling_depth(session_id, 'agent_B') == 0
+
+    sent = mcp_server.send_message(to='agent_A', content='resolved', type='urgent', sender_id='agent_B', ctx=ctx_b)
+    assert sent
+
+    # Unsubscribe cleans up all state symmetrically
+    mcp_server.signal_delivery_state.set_cursor(session_id, 'agent_B', 42)
+    unsub_msg = mcp_server.signal_unsubscribe(agent_id='agent_B', ctx=ctx_b)
+    assert 'Unsubscribed agent_B' in unsub_msg
+    assert session_id not in mcp_server.signal_delivery_state._subscribers
+    assert (session_id, 'agent_B') not in mcp_server.signal_delivery_state._watch_cursor
+    assert (session_id, 'agent_B') not in mcp_server.signal_delivery_state._subscriber_last_seen
+    assert (session_id, 'agent_B') not in mcp_server.signal_delivery_state._sampling_depth
+
+
+def test_prune_idle_keeps_dormant_subscribers_by_default_and_clear_session_cleans_all():
+    _reset_signal_state()
+    sess = _make_server_session()
+    mcp_server.signal_delivery_state.register_subscriber('sess_dormant', 'agent_B', sess)
+    mcp_server.signal_delivery_state.set_cursor('sess_dormant', 'agent_B', 10)
+    mcp_server.signal_delivery_state.set_sampling_depth('sess_dormant', 'agent_B', 1)
+    # Age last_seen by 2 hours
+    mcp_server.signal_delivery_state._subscriber_last_seen[('sess_dormant', 'agent_B')] -= 7200.0
+
+    # Default prune_idle() must NOT drop dormant live subscribers
+    mcp_server.signal_delivery_state.prune_idle()
+    assert 'sess_dormant' in mcp_server.signal_delivery_state._subscribers
+
+    # Session close cleans every associated map symmetrically
+    mcp_server.signal_delivery_state.clear_session('sess_dormant')
+    assert 'sess_dormant' not in mcp_server.signal_delivery_state._subscribers
+    assert ('sess_dormant', 'agent_B') not in mcp_server.signal_delivery_state._watch_cursor
+    assert ('sess_dormant', 'agent_B') not in mcp_server.signal_delivery_state._subscriber_last_seen
+    assert ('sess_dormant', 'agent_B') not in mcp_server.signal_delivery_state._sampling_depth
+
+
+def test_missing_session_db_has_no_creation_side_effect(signal_workspace):
+    tmp_path, _ = signal_workspace
+    ghost_session = 'sess_does_not_exist'
+    db_path = tmp_path / '.tur' / 'sessions' / ghost_session / 'session.db'
+
+    assert mcp_server.read_signals_resource(ghost_session) == '[]'
+    assert session.get_signals_since(ghost_session, 'agent_A') == []
+    assert not db_path.exists()
+
+
+def test_tur_adm_has_no_signal_subcommand():
+    """Reactive signal subscription belongs strictly to live MCP sessions, not tur-adm."""
+    runner = CliRunner()
+    res = runner.invoke(admin_app, ['signal', '--help'])
+    assert res.exit_code != 0

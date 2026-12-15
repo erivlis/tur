@@ -1,9 +1,12 @@
 import asyncio
 import os
 import sys
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, create_autospec, patch
 
 import pytest
+from mcp.server.mcpserver.context import Context
+from mcp.server.session import ServerSession
+from mcp.types import CreateMessageResult, TextContent
 
 from tur._helpers import (
     _clean_json_response,
@@ -47,12 +50,39 @@ def test_run_async_inside_thread_with_loop():
     assert res == 'from_coro'
 
 
+def _make_autospec_ctx(create_message_return):
+    """Build a live-signature Context + ServerSession double matching MCP SDK v2."""
+    ctx = create_autospec(Context, instance=True)
+    server_session = create_autospec(ServerSession, instance=True)
+    server_session.create_message = AsyncMock(return_value=create_message_return)
+    ctx.session = server_session
+    return ctx
+
+
+@pytest.mark.asyncio
+async def test_mcp_sample_real_create_message_result():
+    mock_res = CreateMessageResult(
+        role='assistant',
+        content=TextContent(type='text', text='sdk v2 sampled text'),
+        model='test-model',
+    )
+    ctx = _make_autospec_ctx(mock_res)
+
+    res = await _mcp_sample(ctx, 'prompt', system_prompt='sys', max_tokens=512)
+    assert res == 'sdk v2 sampled text'
+    ctx.session.create_message.assert_awaited_once()
+    kwargs = ctx.session.create_message.call_args.kwargs
+    assert kwargs['max_tokens'] == 512
+    assert kwargs['system_prompt'] == 'sys'
+    assert kwargs['messages'][0].role == 'user'
+    assert kwargs['messages'][0].content.text == 'prompt'
+
+
 @pytest.mark.asyncio
 async def test_mcp_sample_text_attr():
-    ctx = MagicMock()
     mock_res = MagicMock()
     mock_res.text = 'generated text'
-    ctx.sample = AsyncMock(return_value=mock_res)
+    ctx = _make_autospec_ctx(mock_res)
 
     res = await _mcp_sample(ctx, 'prompt')
     assert res == 'generated text'
@@ -60,10 +90,9 @@ async def test_mcp_sample_text_attr():
 
 @pytest.mark.asyncio
 async def test_mcp_sample_content_str():
-    ctx = MagicMock()
     mock_res = MagicMock(spec=['content'])
     mock_res.content = 'content text'
-    ctx.sample = AsyncMock(return_value=mock_res)
+    ctx = _make_autospec_ctx(mock_res)
 
     res = await _mcp_sample(ctx, 'prompt')
     assert res == 'content text'
@@ -71,7 +100,6 @@ async def test_mcp_sample_content_str():
 
 @pytest.mark.asyncio
 async def test_mcp_sample_content_list():
-    ctx = MagicMock()
     mock_item1 = MagicMock(spec=['text'])
     mock_item1.text = 'Hello '
     mock_item2 = MagicMock(spec=['value'])
@@ -82,7 +110,7 @@ async def test_mcp_sample_content_list():
 
     mock_res = MagicMock(spec=['content'])
     mock_res.content = [mock_item1, mock_item2, mock_item3, mock_item4, mock_item5]
-    ctx.sample = AsyncMock(return_value=mock_res)
+    ctx = _make_autospec_ctx(mock_res)
 
     res = await _mcp_sample(ctx, 'prompt')
     assert res == 'Hello World from dict 42'
@@ -90,12 +118,17 @@ async def test_mcp_sample_content_list():
 
 @pytest.mark.asyncio
 async def test_mcp_sample_fallback():
-    ctx = MagicMock()
     mock_res = 'plain string result'
-    ctx.sample = AsyncMock(return_value=mock_res)
+    ctx = _make_autospec_ctx(mock_res)
 
     res = await _mcp_sample(ctx, 'prompt')
     assert res == 'plain string result'
+
+
+@pytest.mark.asyncio
+async def test_mcp_sample_missing_session_raises():
+    with pytest.raises(RuntimeError, match=r'session\.create_message'):
+        await _mcp_sample(object(), 'prompt')
 
 
 def test_clean_json_response():
@@ -139,10 +172,12 @@ def test_local_gemini_generate_import_error():
 
 
 def test_require_inference_with_ctx():
-    ctx = MagicMock()
-    mock_res = MagicMock()
-    mock_res.text = '```json\n{"test": true}\n```'
-    ctx.sample = AsyncMock(return_value=mock_res)
+    mock_res = CreateMessageResult(
+        role='assistant',
+        content=TextContent(type='text', text='```json\n{"test": true}\n```'),
+        model='test-model',
+    )
+    ctx = _make_autospec_ctx(mock_res)
 
     res = require_inference('prompt', ctx, 'test task')
     assert res == '{"test": true}'

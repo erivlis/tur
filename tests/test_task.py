@@ -81,6 +81,7 @@ def test_claim_and_get_task(mock_task_workspace):
     assert t.task_id == 'EP-0147'
     assert t.status == 'in_progress'
     assert len(t.work_items) == 3
+    assert t.manifestation is not None
     assert t.manifestation.agent_id == 'agent-1'
 
     # Retrieve by default (singleton)
@@ -163,6 +164,7 @@ def test_handover_and_complete_task(mock_task_workspace):
     # Complete task
     t_completed = task.seal_task(sess_id, task_id='EP-0147')
     assert t_completed.status == 'completed'
+    assert t_completed.manifestation is not None
     assert t_completed.manifestation.completed_at is not None
 
 
@@ -191,6 +193,7 @@ def test_dependency_blocking_and_reactive_unblocking(mock_task_workspace):
     task.seal_task(sess_id, task_id='TASK-A')
 
     t_b_updated = task.get_task(sess_id, task_id='TASK-B')
+    assert t_b_updated is not None
     assert t_b_updated.status == 'in_progress'
 
 
@@ -206,6 +209,7 @@ def test_task_lease_expiry(mock_task_workspace):
     )
 
     # Fast forward claimed_at in the task
+    assert t.manifestation is not None
     t.manifestation.claimed_at = '2020-01-01T00:00:00+00:00'
     task.save_task(sess_id, t, updated_by='test')
 
@@ -220,6 +224,7 @@ def test_task_lease_expiry(mock_task_workspace):
         agent_id='agent-fresh',
         force=False,
     )
+    assert reclaimed.manifestation is not None
     assert reclaimed.manifestation.agent_id == 'agent-fresh'
 
 
@@ -328,3 +333,134 @@ def test_mcp_task_tools(mock_task_workspace):
     # Complete via MCP
     complete_res = mcp_server.complete_task('MCP-001')
     assert 'completed' in complete_res
+
+
+def test_task_lease_kept_alive_by_sqlite_naive_utc_heartbeat(mock_task_workspace, caplog):
+    """Regression test for P0-13: SQLite CURRENT_TIMESTAMP naive UTC heartbeat must keep lease alive."""
+    import logging
+
+    _, _, sess_id = mock_task_workspace
+
+    # Register agent in SQLite agents table (sets last_heartbeat = CURRENT_TIMESTAMP, naive UTC string)
+    session.start_session_logic(sess_id, agent_id='agent-alive')
+
+    t = task.claim_task(
+        session_id=sess_id,
+        task_id='TASK-HB',
+        title='Heartbeat Lease Test',
+        agent_id='agent-alive',
+        lease_ttl_minutes=5,
+    )
+    # Backdate claimed_at past TTL while agent heartbeat remains fresh
+    assert t.manifestation is not None
+    t.manifestation.claimed_at = '2020-01-01T00:00:00+00:00'
+    task.save_task(sess_id, t, updated_by='test')
+
+    with caplog.at_level(logging.WARNING, logger='tur.task'):
+        assert task.is_lease_expired(t, sess_id) is False
+    assert not caplog.records
+
+    # Rival agent must be rejected while heartbeat is fresh
+    with pytest.raises(ValueError, match='TaskConflictError'):
+        task.claim_task(
+            session_id=sess_id,
+            task_id='TASK-HB',
+            title='Hijack Attempt',
+            agent_id='agent-rival',
+            force=False,
+        )
+
+    # Backdate SQLite heartbeat as well -> now lease is expired
+    conn = session.get_db_connection(sess_id)
+    try:
+        conn.execute("UPDATE agents SET last_heartbeat = '2020-01-01 00:00:00' WHERE id = ?", ('agent-alive',))
+        conn.commit()
+    finally:
+        conn.close()
+
+    assert task.is_lease_expired(t, sess_id) is True
+
+    # Malformed heartbeat logs a warning instead of failing silently
+    conn = session.get_db_connection(sess_id)
+    try:
+        conn.execute("UPDATE agents SET last_heartbeat = 'not-a-timestamp' WHERE id = ?", ('agent-alive',))
+        conn.commit()
+    finally:
+        conn.close()
+
+    with caplog.at_level(logging.WARNING, logger='tur.task'):
+        assert task.is_lease_expired(t, sess_id) is True
+    assert any('Failed to parse last_heartbeat' in r.message for r in caplog.records)
+
+
+def test_claim_task_atomic_concurrency(mock_task_workspace):
+    """Concurrent claims for the same task must serialize atomically: 1 succeeds, 1 conflicts."""
+    import concurrent.futures
+    import threading
+
+    _, _, sess_id = mock_task_workspace
+    barrier = threading.Barrier(2)
+
+    def attempt_claim(agent_id: str) -> str:
+        barrier.wait()
+        try:
+            task.claim_task(
+                session_id=sess_id,
+                task_id='TASK-RACE',
+                title='Race Task',
+                agent_id=agent_id,
+                lease_ttl_minutes=60,
+            )
+        except ValueError as e:
+            if 'TaskConflictError' in str(e):
+                return 'conflict'
+            raise
+        else:
+            return 'claimed'
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(attempt_claim, 'agent-alpha')
+        f2 = pool.submit(attempt_claim, 'agent-beta')
+        outcomes = sorted([f1.result(), f2.result()])
+
+    assert outcomes == ['claimed', 'conflict']
+
+
+def test_parallel_claim_does_not_clobber_active_default_task(mock_task_workspace):
+    _, _, sess_id = mock_task_workspace
+
+    task.claim_task(session_id=sess_id, task_id='TASK-FIRST', title='First', agent_id='agent-1')
+    task.claim_task(session_id=sess_id, task_id='TASK-SECOND', title='Second', agent_id='agent-2')
+
+    default_task = task.get_task(sess_id)
+    assert default_task is not None
+    assert default_task.task_id == 'TASK-FIRST'
+    second = task.get_task(sess_id, 'TASK-SECOND')
+    assert second is not None
+    assert second.task_id == 'TASK-SECOND'
+
+
+def test_check_item_rejects_zero_based_index(mock_task_workspace):
+    _, _, sess_id = mock_task_workspace
+    task.claim_task(
+        session_id=sess_id,
+        task_id='TASK-IDX',
+        title='Strict Indexing',
+        agent_id='agent-1',
+        work_items=['Only item'],
+    )
+    with pytest.raises(ValueError, match="Work item '0' not found"):
+        task.check_item(sess_id, item_identifier=0, task_id='TASK-IDX')
+    with pytest.raises(ValueError, match="Work item '0' not found"):
+        task.check_item(sess_id, item_identifier='0', task_id='TASK-IDX')
+
+
+def test_task_claim_cli_propagates_harness(mock_task_workspace, monkeypatch):
+    _, _, sess_id = mock_task_workspace
+    monkeypatch.setenv('TUR_HARNESS', 'antigravity')
+    res = runner.invoke(agent_app, ['task', 'claim', 'CLI-HARNESS', '--title', 'Harness Test'])
+    assert res.exit_code == 0
+    claimed = task.get_task(sess_id, 'CLI-HARNESS')
+    assert claimed is not None
+    assert claimed.manifestation is not None
+    assert claimed.manifestation.harness == 'antigravity'

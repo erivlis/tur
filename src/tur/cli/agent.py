@@ -1307,6 +1307,7 @@ def task_claim_cmd(
             task_id=task_id,
             title=title,
             agent_id=modifier_id,
+            harness=os.environ.get('TUR_HARNESS', 'cli'),
             objective=objective,
             work_items=work_items,
             target_files=target_files,

@@ -51,14 +51,26 @@ def run_async(coro: Any) -> Any:
     return asyncio.run(coro)
 
 
-async def _mcp_sample(ctx: Any, prompt: str, system_prompt: str | None = None) -> str:
-    """Helper to request sampling from the MCP client's LLM."""
-    result = await ctx.sample(messages=prompt, system_prompt=system_prompt)
+async def _mcp_sample(ctx: Any, prompt: str, system_prompt: str | None = None, max_tokens: int = 2048) -> str:
+    """Helper to request sampling from the MCP client's LLM via ServerSession.create_message."""
+    from mcp.types import SamplingMessage, TextContent
+
+    session = getattr(ctx, 'session', None)
+    if session is None or not hasattr(session, 'create_message'):
+        raise RuntimeError('MCP sampling requires an active Context with session.create_message().')
+
+    result = await session.create_message(
+        messages=[SamplingMessage(role='user', content=TextContent(type='text', text=prompt))],
+        max_tokens=max_tokens,
+        system_prompt=system_prompt,
+    )
     if hasattr(result, 'text') and result.text:
         return result.text
     if hasattr(result, 'content'):
         if isinstance(result.content, str):
             return result.content
+        if hasattr(result.content, 'text') and result.content.text:
+            return result.content.text
         if isinstance(result.content, list):
             texts = []
             for item in result.content:
