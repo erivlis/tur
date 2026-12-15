@@ -1449,7 +1449,12 @@ def run_introspection(
     Loads L1 memories and persona compaction config, executes the configured strategy
     (monolithic, chain, or assembly), persists the L2 graph atomically, and subsumes L1 files.
     """
+    from tur.locking import ensure_no_active_migration, resolve_store_root
     from tur.memory.consensus import save_cognitive_map
+
+    store_root = resolve_store_root(persona_dir)
+    if store_root is not None:
+        ensure_no_active_migration(store_root)
 
     compaction_lock = persona_dir / '.locks' / 'compaction.lock'
     with state_lock(compaction_lock, timeout=HEAVY_LOCK_TIMEOUT_SECONDS):

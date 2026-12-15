@@ -15,6 +15,7 @@ import contextlib
 import os
 import re
 import shutil
+import sqlite3
 import stat
 import tarfile
 import tempfile
@@ -44,7 +45,9 @@ from tur.models import CURRENT_STORAGE_SCHEMA_VERSION
 from tur.paths import BACKUPS_DIRNAME, PERSONAS_FILENAME, resolve_backups_dir
 
 EXCLUDED_TOP_LEVEL_ENTRIES: frozenset[str] = frozenset({BACKUPS_DIRNAME, '.locks', 'models'})
-TRANSIENT_PREFIXES: tuple[str, ...] = ('.staging-', '.swap-prev-', '.rollback-')
+SAFE_CLEANUP_PREFIXES: tuple[str, ...] = ('.staging-', '.rollback-')
+RECOVERY_SWAP_PREFIX: str = '.swap-prev-'
+TRANSIENT_PREFIXES: tuple[str, ...] = (*SAFE_CLEANUP_PREFIXES, RECOVERY_SWAP_PREFIX)
 AUTO_COMPRESS_THRESHOLD_BYTES: int = 500 * 1024 * 1024  # 500 MB
 _SNAPSHOT_NAME_RE = re.compile(
     r'^snapshot-v(?P<ver>\d+)-(?P<ts>\d{8}_\d{6})(?:_[0-9a-f]+)?(?P<ext>\.tar(?:\.gz)?)$'
@@ -354,6 +357,14 @@ def _fingerprint_memories(root_dir: Path) -> list[tuple[Any, ...]]:
                 mem.redacted_at.isoformat() if mem.redacted_at is not None else None,
                 mem.redaction_reason,
                 mem.id if mem.redacted else None,
+                mem.embedding_model,
+                tuple(mem.embedding_vector) if mem.embedding_vector is not None else None,
+                mem.elevation_level,
+                mem.falsification_resistance_score,
+                mem.corroboration_count,
+                mem.refutation_count,
+                mem.degree_centrality,
+                _canonicalize_yaml_value(mem.staged_principle),
             )
         )
     records.sort(key=repr)
@@ -398,6 +409,10 @@ def _fingerprint_concepts(root_dir: Path) -> list[tuple[Any, ...]]:
                 float(fm.get('confidence', 1.0)),
                 bool(fm.get('pinned', False)),
                 fm.get('status'),
+                _canonicalize_yaml_value(fm.get('provenance')),
+                fm.get('decay_rate'),
+                _canonicalize_yaml_value(fm.get('jtms_dilemma')),
+                _canonicalize_yaml_value(fm.get('justifications')),
                 rel_sig,
             )
         else:
@@ -473,13 +488,79 @@ def _fingerprint_sessions(root_dir: Path) -> list[tuple[Any, ...]]:
     return records
 
 
+def _fingerprint_sqlite_db(db_path: Path) -> tuple[Any, ...]:
+    """Capture a deterministic table-and-row fingerprint of a SQLite database."""
+    conn = sqlite3.connect(db_path, timeout=5.0)
+    try:
+        tables = [
+            row[0]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+            ).fetchall()
+        ]
+        table_sigs: list[tuple[str, tuple[tuple[Any, ...], ...]]] = []
+        for table in tables:
+            safe_table = table.replace('"', '""')
+            rows = conn.execute(f'SELECT * FROM "{safe_table}"').fetchall()
+            sorted_rows = tuple(sorted((tuple(r) for r in rows), key=repr))
+            table_sigs.append((table, sorted_rows))
+        return tuple(table_sigs)
+    finally:
+        conn.close()
+
+
+def _fingerprint_ancillary_artifacts(root_dir: Path) -> list[tuple[Any, ...]]:
+    """Capture semantic fingerprints for user.yaml, knowledge_graph.yaml, and SQLite DBs."""
+    records: list[tuple[Any, ...]] = []
+    user_yaml = root_dir / 'user.yaml'
+    if user_yaml.exists() and user_yaml.is_file() and not user_yaml.is_symlink():
+        parsed = yaml_safe_load(user_yaml.read_text(encoding='utf-8'))
+        if isinstance(parsed, dict):
+            clean = {k: v for k, v in parsed.items() if k not in ('schema_version', 'storage_schema_version')}
+            records.append(('user.yaml', _canonicalize_yaml_value(clean)))
+        else:
+            records.append(('user.yaml', _canonicalize_yaml_value(parsed)))
+
+    personas_root = root_dir / 'personas'
+    if personas_root.exists() and personas_root.is_dir():
+        for p_dir in sorted(personas_root.iterdir()):
+            if not p_dir.is_dir() or p_dir.is_symlink():
+                continue
+            kg_path = p_dir / 'knowledge_graph.yaml'
+            if kg_path.exists() and kg_path.is_file() and not kg_path.is_symlink():
+                rel = str(kg_path.relative_to(root_dir)).replace('\\', '/')
+                parsed = yaml_safe_load(kg_path.read_text(encoding='utf-8'))
+                if isinstance(parsed, dict):
+                    clean = {k: v for k, v in parsed.items() if k != 'schema_version'}
+                    records.append((rel, _canonicalize_yaml_value(clean)))
+                else:
+                    records.append((rel, _canonicalize_yaml_value(parsed)))
+
+    for entry in sorted(root_dir.iterdir()):
+        if _is_excluded_entry(entry.name) or entry.is_symlink() or not entry.is_dir():
+            continue
+        for dirpath, _dirnames, filenames in os.walk(entry, followlinks=False):
+            for fname in sorted(filenames):
+                if not fname.endswith('.db'):
+                    continue
+                db_path = Path(dirpath) / fname
+                if db_path.is_symlink():
+                    continue
+                rel = str(db_path.relative_to(root_dir)).replace('\\', '/')
+                records.append((rel, _fingerprint_sqlite_db(db_path)))
+
+    records.sort(key=repr)
+    return records
+
+
 def _collect_semantic_fingerprint(root_dir: Path) -> dict[str, list[tuple[Any, ...]]]:
-    """Capture invariant semantic content across memories, concepts, constitutions, and sessions."""
+    """Capture invariant semantic content across memories, concepts, constitutions, sessions, and ancillary state."""
     return {
         'memories': _fingerprint_memories(root_dir),
         'concepts': _fingerprint_concepts(root_dir),
         'constitutions': _fingerprint_constitutions(root_dir),
         'sessions': _fingerprint_sessions(root_dir),
+        'ancillary': _fingerprint_ancillary_artifacts(root_dir),
     }
 
 
@@ -518,6 +599,14 @@ def _compare_semantic_fingerprints(
         )
     elif before['sessions'] != after['sessions']:
         errors.append('Session manifest or session notes content changed during migration.')
+
+    if len(before.get('ancillary', [])) != len(after.get('ancillary', [])):
+        errors.append(
+            f'Ancillary state count mismatch after migration: '
+            f'before={len(before.get("ancillary", []))}, after={len(after.get("ancillary", []))}.'
+        )
+    elif before.get('ancillary', []) != after.get('ancillary', []):
+        errors.append('Ancillary state (user.yaml, knowledge_graph.yaml, or SQLite DB) changed during migration.')
     return errors
 
 
@@ -595,7 +684,7 @@ def safe_extract_tar(tar: tarfile.TarFile, dest_dir: Path) -> None:
     for member in tar.getmembers():
         if not (member.isfile() or member.isdir()):
             raise PermissionError(
-                f"Snapshot archive contains disallowed entry (symlink/hardlink/device): '{member.name}'"
+                f"Archive contains a symlink or hardlink (disallowed entry): '{member.name}'"
             )
         raw_name = member.name
         win_path = PureWindowsPath(raw_name)
@@ -606,13 +695,13 @@ def safe_extract_tar(tar: tarfile.TarFile, dest_dir: Path) -> None:
             or '..' in posix_path.parts
             or '..' in win_path.parts
         ):
-            raise PermissionError(f"Snapshot archive contains path traversal entry: '{member.name}'")
+            raise PermissionError(f"Archive contains a path traversal entry: '{member.name}'")
 
         member_path = (resolved_dest / posix_path).resolve()
         try:
             member_path.relative_to(resolved_dest)
         except ValueError as exc:
-            raise PermissionError(f"Snapshot archive contains path traversal entry: '{member.name}'") from exc
+            raise PermissionError(f"Archive contains a path traversal entry: '{member.name}'") from exc
         safe_members.append(member)
 
     if hasattr(tarfile, 'data_filter'):
@@ -762,6 +851,70 @@ def prune_snapshots(backup_dir: Path, *, keep: int = 5, dry_run: bool = False) -
         path.unlink(missing_ok=True)
         removed.append(path)
     return removed
+
+
+def _checkpoint_store_sqlite_dbs(
+    store_dir: Path,
+    extra_excluded: frozenset[str] = frozenset(),
+) -> None:
+    """Flush SQLite WAL journals into main `.db` files before snapshotting or staging."""
+    for entry in sorted(store_dir.iterdir()):
+        if _is_excluded_entry(entry.name, extra_excluded) or entry.is_symlink() or not entry.is_dir():
+            continue
+        for dirpath, _dirnames, filenames in os.walk(entry, followlinks=False):
+            for fname in sorted(filenames):
+                if not fname.endswith('.db'):
+                    continue
+                db_path = Path(dirpath) / fname
+                if db_path.is_symlink():
+                    continue
+                conn = sqlite3.connect(db_path, timeout=5.0)
+                try:
+                    conn.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+                finally:
+                    conn.close()
+
+
+def _acquire_runtime_locks(
+    store_dir: Path,
+    stack: contextlib.ExitStack,
+    extra_excluded: frozenset[str] = frozenset(),
+) -> None:
+    """Acquire any existing runtime locks (session.lock, compaction.lock) in deterministic order."""
+    lock_paths: list[Path] = []
+    for entry in sorted(store_dir.iterdir()):
+        if _is_excluded_entry(entry.name, extra_excluded) or entry.is_symlink() or not entry.is_dir():
+            continue
+        for dirpath, _dirnames, filenames in os.walk(entry, followlinks=False):
+            dp = Path(dirpath)
+            if dp.name != '.locks':
+                continue
+            for fname in sorted(filenames):
+                if fname in ('session.lock', 'compaction.lock'):
+                    lock_paths.append(dp / fname)
+    for lock_path in sorted(set(lock_paths)):
+        stack.enter_context(state_lock(lock_path, timeout=HEAVY_LOCK_TIMEOUT_SECONDS))
+
+
+def _validate_extracted_snapshot(staging_dir: Path, snapshot_path: Path) -> None:
+    """Verify an extracted snapshot contains at least one valid Tur storage artifact."""
+    top_entries = [e for e in staging_dir.iterdir() if not _is_excluded_entry(e.name)]
+    if not top_entries:
+        raise MigrationValidationError(
+            f"Snapshot '{snapshot_path.name}' is empty; refusing to overwrite active storage.",
+            errors=['Empty snapshot archive'],
+        )
+    has_manifest = any((staging_dir / name).is_file() for name in (PERSONAS_FILENAME, STATE_FILENAME, 'user.yaml'))
+    has_tur_dir = any(
+        (staging_dir / dname).is_dir() and any((staging_dir / dname).iterdir())
+        for dname in ('personas', 'memories', 'sessions')
+    )
+    if not (has_manifest or has_tur_dir):
+        raise MigrationValidationError(
+            f"Snapshot '{snapshot_path.name}' does not contain a recognizable Tur storage bank; "
+            'refusing to overwrite active storage.',
+            errors=['Archive lacks Tur storage manifests and directories'],
+        )
 
 
 def _atomic_swap_store(
@@ -952,7 +1105,11 @@ class MigrationRunner:
                 verified_files=plan.file_count,
             )
 
-        with state_lock(self._lock_target(), timeout=HEAVY_LOCK_TIMEOUT_SECONDS):
+        with contextlib.ExitStack() as lock_stack:
+            lock_stack.enter_context(state_lock(self._lock_target(), timeout=HEAVY_LOCK_TIMEOUT_SECONDS))
+            _acquire_runtime_locks(self.store_dir, lock_stack, extra_excluded=self._extra_excluded)
+            _checkpoint_store_sqlite_dbs(self.store_dir, extra_excluded=self._extra_excluded)
+
             # Re-verify current version, migration path, and integrity under exclusive lock (TOCTOU safe)
             locked_version = detect_storage_schema_version(self.store_dir)
             if locked_version >= plan.target_version:
@@ -1035,13 +1192,19 @@ class MigrationRunner:
             raise FileNotFoundError(f"Storage bank directory does not exist: '{self.store_dir}'")
 
         snapshot_path = resolve_snapshot(self.backup_dir, snapshot_ref)
-        with state_lock(self._lock_target(), timeout=HEAVY_LOCK_TIMEOUT_SECONDS):
+        with contextlib.ExitStack() as lock_stack:
+            lock_stack.enter_context(state_lock(self._lock_target(), timeout=HEAVY_LOCK_TIMEOUT_SECONDS))
+            _acquire_runtime_locks(self.store_dir, lock_stack, extra_excluded=self._extra_excluded)
+            _checkpoint_store_sqlite_dbs(self.store_dir, extra_excluded=self._extra_excluded)
+
             run_id = uuid.uuid4().hex[:12]
             staging_dir = self.store_dir / f'.rollback-{run_id}'
             staging_dir.mkdir(parents=True, exist_ok=True)
             try:
                 with tarfile.open(snapshot_path, mode='r:*') as tar:
                     safe_extract_tar(tar, staging_dir)
+
+                _validate_extracted_snapshot(staging_dir, snapshot_path)
 
                 verified_files, errors = verify_store_integrity(staging_dir)
                 if errors:

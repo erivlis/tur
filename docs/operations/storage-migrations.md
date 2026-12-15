@@ -97,7 +97,8 @@ tur-adm rollback --snapshot snapshot-v1-20261202_083000_a1b2c3d4 --yes
 tur-adm backups prune --keep 5 --dry-run
 tur-adm backups prune --keep 5 --yes
 
-# Storage hygiene: remove abandoned .staging-/.swap-prev-/.rollback- dirs and old snapshots
+# Storage hygiene: remove abandoned .staging-/.rollback- dirs and old snapshots
+# (.swap-prev-* recovery dirs are preserved unless --include-swap-recovery is passed)
 tur-adm clean --keep-snapshots 5 --yes
 ```
 
@@ -109,4 +110,5 @@ tur-adm clean --keep-snapshots 5 --yes
 | `StorageMigrationRequired: Inconsistent storage_schema_version` | `personas.yaml` and `state.yaml` disagree on `storage_schema_version`. | Inspect both files or restore a verified pre-migration snapshot with `tur-adm rollback`. |
 | `Stage 1 pre-flight audit failed` | A memory file failed SHA-256 Merkle verification, YAML is malformed, or a disallowed symlink exists inside active storage. | Repair or remove the reported artifact before re-running `tur-adm migrate --dry-run`. |
 | `Both global and local storage banks have migration snapshots` | `tur-adm rollback` was invoked without `--global` or `--local` while both banks hold snapshots. | Re-run with `--global`, `--local`, or an explicit `--snapshot <id>`. |
-| Leftover `.staging-*`, `.swap-prev-*`, or `.rollback-*` directory | Hard process kill (`SIGKILL`) or power loss during Stage 3/5. | Active storage remains intact; run `tur-adm clean --dry-run` then `tur-adm clean` to inspect and remove transient directories. |
+| Leftover `.staging-*` or `.rollback-*` directory | Hard process kill (`SIGKILL`) or power loss during Stage 3/4 extraction. | Active storage remains intact; run `tur-adm clean --dry-run` then `tur-adm clean` to inspect and remove transient directories. |
+| Leftover `.swap-prev-*` directory | Hard process kill or I/O error during Stage 5 atomic swap. | **Do not delete blindly.** Inspect active storage and `.swap-prev-*`, or restore from the pre-migration snapshot via `tur-adm rollback`. Only pass `tur-adm clean --include-swap-recovery` after confirming active storage is intact. |

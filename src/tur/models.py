@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Any
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, model_validator
 
 CURRENT_STORAGE_SCHEMA_VERSION: int = 1
 MIN_SUPPORTED_STORAGE_SCHEMA_VERSION: int = 1
@@ -205,6 +205,9 @@ class Memory(BaseModel):
     degree_centrality: float = Field(
         default=0.0, ge=0.0, description='Graph centrality measure in the L2 Cognitive Map'
     )
+    staged_principle: dict[str, Any] | None = Field(
+        default=None, description='Staged Principle payload awaiting sovereign ratification (EP-0138)'
+    )
 
     # Provenance & Staleness Decay fields
     confidence: float = Field(default=1.0, ge=0.0, le=1.0, description='Confidence score in [0.0, 1.0]')
@@ -221,7 +224,7 @@ class Memory(BaseModel):
     embedding_vector: list[float] | None = Field(default=None, description='Dense semantic embedding vector')
 
     # Storage Schema Versioning (EP-0125)
-    schema_version: int = Field(
+    schema_version: StrictInt = Field(
         default=CURRENT_STORAGE_SCHEMA_VERSION,
         ge=1,
         description='OKF document schema version.',
@@ -455,7 +458,7 @@ class PersonaIndex(BaseModel):
     The root model for the persona index file (personas.yaml).
     """
 
-    storage_schema_version: int = Field(
+    storage_schema_version: StrictInt = Field(
         default=CURRENT_STORAGE_SCHEMA_VERSION,
         ge=1,
         description='Storage bank schema version.',
@@ -510,7 +513,7 @@ class SystemState(BaseModel):
     Tracks active workspace assignments.
     """
 
-    storage_schema_version: int = Field(
+    storage_schema_version: StrictInt = Field(
         default=CURRENT_STORAGE_SCHEMA_VERSION,
         ge=1,
         description='Storage bank schema version.',

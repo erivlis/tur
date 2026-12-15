@@ -25,10 +25,12 @@ All Principle elevations require sovereign human approval via `tur-adm persona a
 
 from __future__ import annotations
 
+import contextlib
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
-from tur.models import Memory, MemoryType, Principle
+from tur.models import Memory, MemoryLink, MemoryScope, MemoryType, Principle
 
 # Phase transition thresholds for the Falsification Resistance Score (Phi)
 PHI_FACT_TO_INSIGHT = 5.0
@@ -40,7 +42,7 @@ PHI_CORE_TO_PRINCIPLE = 50.0
 ALPHA_CENTRALITY = 0.5
 
 # Mapping from elevation level to MemoryType
-LEVEL_TO_TYPE: dict[int, MemoryType] = {
+LEVEL_TO_TYPE: dict[int, MemoryType | None] = {
     0: MemoryType.FACT,
     1: MemoryType.INSIGHT,
     2: MemoryType.AXIOM,
@@ -59,6 +61,9 @@ TYPE_TO_LEVEL: dict[MemoryType | str, int] = {
     'core': 3,
 }
 
+_CORROBORATION_RELATIONS = frozenset({'supports', 'corroborates', 'refines', 'confirms'})
+_REFUTATION_RELATIONS = frozenset({'refutes', 'refuted_by', 'contradicts', 'supersedes'})
+
 
 @dataclass
 class ElevationResult:
@@ -71,6 +76,9 @@ class ElevationResult:
     promoted: bool
     reason: str
     requires_human_approval: bool = False
+    corroboration_count: int = 0
+    refutation_count: int = 0
+    degree_centrality: float = 0.0
 
 
 def compute_phi(
@@ -100,22 +108,119 @@ def compute_phi(
     return corroboration - refutation_penalty + centrality_bonus
 
 
-def evaluate_elevation(memory: Memory) -> ElevationResult:
+def _extract_l2_telemetry(
+    memory_id: str,
+    persona_dir: Path,
+) -> tuple[int, int, float]:
+    """Derive corroboration, refutation, and degree centrality from the L2 Cognitive Map."""
+    import networkx as nx
+
+    from tur.memory import load_cognitive_map
+
+    graph = load_cognitive_map(persona_dir)
+    if graph is None or graph.number_of_nodes() == 0:
+        return 0, 0, 0.0
+
+    centrality_map = nx.degree_centrality(graph) if graph.number_of_nodes() > 1 else {}
+    l2_corroboration = 0
+    l2_refutation = 0
+    max_centrality = 0.0
+
+    for node_id, data in graph.nodes(data=True):
+        sources = data.get('sources') or []
+        if not isinstance(sources, list):
+            continue
+        if memory_id not in sources and not any(str(s).startswith(memory_id) for s in sources):
+            continue
+        status = str(data.get('status', 'active'))
+        if status in ('refuted', 'superseded'):
+            l2_refutation += 1
+        else:
+            l2_corroboration += 1 + int(data.get('retrieval_count', 0) or 0)
+        max_centrality = max(max_centrality, float(centrality_map.get(node_id, 0.0)))
+
+    return l2_corroboration, l2_refutation, max_centrality
+
+
+def compute_live_epistemic_telemetry(
+    memory: Memory,
+    persona_dir: Path,
+    all_memories: list[Memory] | None = None,
+) -> tuple[int, int, float]:
+    """Derive live corroboration, refutation, and degree centrality from L1 links and L2 graph.
+
+    Takes the maximum of stored memory counters and live repository observations so
+    explicitly recorded values are never lost while newly accrued evidence is reflected.
+    """
+    corroboration = int(memory.corroboration_count or 0)
+    refutation = int(memory.refutation_count or 0)
+    centrality = float(memory.degree_centrality or 0.0)
+
+    if not memory.id:
+        return corroboration, refutation, centrality
+
+    target_uri = f'tur://memory/{memory.id}'
+    l1_corroboration = 0
+    l1_refutation = 0
+    if all_memories is not None:
+        for other in all_memories:
+            if other.id == memory.id:
+                continue
+            for link in other.links:
+                if link.uri != target_uri and not link.uri.endswith(f'/{memory.id}'):
+                    continue
+                rel = (link.relation or '').strip().lower()
+                if rel in _REFUTATION_RELATIONS:
+                    l1_refutation += 1
+                elif rel in _CORROBORATION_RELATIONS or not rel:
+                    l1_corroboration += 1
+
+    l2_corroboration = 0
+    l2_refutation = 0
+    l2_centrality = 0.0
+    with contextlib.suppress(Exception):
+        l2_corroboration, l2_refutation, l2_centrality = _extract_l2_telemetry(memory.id, persona_dir)
+
+    return (
+        max(corroboration, l1_corroboration + l2_corroboration),
+        max(refutation, l1_refutation + l2_refutation),
+        max(centrality, l2_centrality),
+    )
+
+
+def evaluate_elevation(
+    memory: Memory,
+    *,
+    persona_dir: Path | None = None,
+    all_memories: list[Memory] | None = None,
+) -> ElevationResult:
     """
     Evaluate whether a memory is eligible for elevation to the next epistemological tier.
 
+    When ``persona_dir`` is provided, enriches corroboration, refutation, and L2 degree
+    centrality from live workspace state before computing Phi.
+
     Args:
         memory: The Memory to evaluate.
+        persona_dir: Optional persona directory for live L1/L2 telemetry enrichment.
+        all_memories: Optional preloaded list of L1 memories to avoid redundant disk reads.
 
     Returns:
         ElevationResult with promotion decision and reasoning.
     """
-    current_level = memory.elevation_level or 0
-    phi = compute_phi(
-        memory.corroboration_count or 0,
-        memory.refutation_count or 0,
-        memory.degree_centrality or 0.0,
-    )
+    current_level = max(int(memory.elevation_level or 0), type_to_level(memory.type))
+    if persona_dir is not None:
+        corroboration, refutation, centrality = compute_live_epistemic_telemetry(
+            memory,
+            persona_dir,
+            all_memories=all_memories,
+        )
+    else:
+        corroboration = memory.corroboration_count or 0
+        refutation = memory.refutation_count or 0
+        centrality = memory.degree_centrality or 0.0
+
+    phi = compute_phi(corroboration, refutation, centrality)
 
     # Determine the target level based on Phi thresholds
     target_level = current_level
@@ -146,45 +251,75 @@ def evaluate_elevation(memory: Memory) -> ElevationResult:
         promoted=target_level > current_level,
         reason=reason,
         requires_human_approval=requires_human_approval,
+        corroboration_count=corroboration,
+        refutation_count=refutation,
+        degree_centrality=centrality,
     )
 
 
 def promote_memory(memory: Memory, target_level: int) -> Memory:
     """
-    Promote a memory to the target epistemological tier.
+    Promote a memory to the target epistemological tier without mutating the source hash.
 
-    Updates the memory's type, elevation_level, and status accordingly.
-    For Principle tier (level 4), the memory is marked pending_approval
-    awaiting sovereign human ratification.
+    Returns a new Merkle-valid Memory object (with a freshly computed SHA-256 ``id``
+    and a lineage link back to the original memory) whenever ``target_level`` advances
+    the memory's tier. For Principle tier (level 4), the returned memory has
+    ``status='pending_approval'`` awaiting sovereign human ratification.
 
     Args:
-        memory: The Memory to promote.
+        memory: The source Memory to promote.
         target_level: The target epistemological tier (0-4).
 
     Returns:
-        The promoted Memory object.
+        A promoted Memory object (or the original memory unchanged if no promotion occurs).
     """
     current_level = memory.elevation_level or 0
 
     if target_level <= current_level:
         return memory
 
-    memory.elevation_level = target_level
-
     if target_level == 1:
-        memory.type = MemoryType.INSIGHT
-        memory.status = 'active'
+        new_type = MemoryType.INSIGHT
+        new_status = 'active'
     elif target_level == 2:
-        memory.type = MemoryType.AXIOM
-        memory.status = 'active'
-    elif target_level == 3:
-        memory.type = MemoryType.CORE
-        memory.status = 'pending_approval'  # Requires tur-adm memory approve
-    elif target_level == 4:
-        memory.type = MemoryType.CORE
-        memory.status = 'pending_approval'  # Requires tur-adm persona approve-principle
+        new_type = MemoryType.AXIOM
+        new_status = 'active'
+    elif target_level in (3, 4):
+        new_type = MemoryType.CORE
+        new_status = 'pending_approval'
+    else:
+        return memory
 
-    return memory
+    links = list(memory.links)
+    if memory.id:
+        lineage_uri = f'tur://memory/{memory.id}'
+        if not any(lnk.uri == lineage_uri for lnk in links):
+            links.append(MemoryLink(uri=lineage_uri, relation='elevated_from'))
+
+    return Memory(
+        id='',
+        timestamp=memory.timestamp,
+        type=new_type,
+        scope=memory.scope,
+        tags=list(memory.tags),
+        content=memory.content,
+        links=links,
+        source_session=memory.source_session,
+        core_type=memory.core_type,
+        derived_principle=memory.derived_principle,
+        ethical_covenant=memory.ethical_covenant,
+        status=new_status,
+        elevation_level=target_level,
+        falsification_resistance_score=memory.falsification_resistance_score,
+        corroboration_count=memory.corroboration_count,
+        refutation_count=memory.refutation_count,
+        degree_centrality=memory.degree_centrality,
+        staged_principle=dict(memory.staged_principle) if memory.staged_principle else None,
+        confidence=memory.confidence,
+        provenance=memory.provenance,
+        decay=memory.decay,
+        schema_version=memory.schema_version,
+    )
 
 
 def stage_principle(
@@ -213,12 +348,52 @@ def stage_principle(
     Returns:
         A Principle object staged for ratification.
     """
+    constraints: list[str] = []
+    if derived_principle and derived_principle.strip():
+        constraints.append(derived_principle.strip())
+    if justification and justification.strip() and justification.strip() not in constraints:
+        constraints.append(justification.strip())
+
     return Principle(
         name=name,
         avatar=avatar,
         role='epistemic_elevation',
-        constraints=[justification] if justification else [],
+        constraints=constraints,
         weight=weight,
+    )
+
+
+def build_staged_principle_memory(
+    source_memory: Memory,
+    staged_principle: Principle,
+    eval_result: ElevationResult,
+    *,
+    derived_principle: str | None = None,
+    ethical_covenant: str | None = None,
+) -> Memory:
+    """Build a fresh, Merkle-valid Core Memory representing a staged Principle proposal."""
+    links = [MemoryLink(uri=f'tur://memory/{source_memory.id}', relation='elevated_from')] if source_memory.id else []
+    tags = list(dict.fromkeys([*source_memory.tags, 'evolution', 'staged_principle']))
+    return Memory(
+        id='',
+        type=MemoryType.CORE,
+        scope=MemoryScope.UNIVERSAL,
+        tags=tags,
+        content=source_memory.content,
+        links=links,
+        source_session=source_memory.source_session,
+        core_type=source_memory.core_type or 'epistemic_elevation',
+        derived_principle=derived_principle or staged_principle.name,
+        ethical_covenant=ethical_covenant or (staged_principle.constraints[-1] if staged_principle.constraints else ''),
+        status='pending_approval',
+        elevation_level=4,
+        falsification_resistance_score=eval_result.phi_score,
+        corroboration_count=eval_result.corroboration_count,
+        refutation_count=eval_result.refutation_count,
+        degree_centrality=eval_result.degree_centrality,
+        staged_principle=staged_principle.model_dump(),
+        confidence=source_memory.confidence,
+        provenance=source_memory.provenance,
     )
 
 

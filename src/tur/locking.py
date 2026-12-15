@@ -30,6 +30,34 @@ MAX_POLL_INTERVAL_SECONDS: float = 0.25  # 250ms upper bound for decorrelated ji
 FAST_LOCK_TIMEOUT_SECONDS: float = 3.0  # Interactive state mutations (session notes, telemetry)
 HEAVY_LOCK_TIMEOUT_SECONDS: float = 30.0  # Storage migrations and Merkle graph compaction
 DEFAULT_LOCK_TIMEOUT_SECONDS: float = FAST_LOCK_TIMEOUT_SECONDS
+MIGRATION_LOCK_FILENAME: str = 'migration.lock'
+
+
+def resolve_store_root(path: Path) -> Path | None:
+    """Walk upward from *path* to locate the enclosing `.tur` storage bank root, if any."""
+    resolved = path.resolve()
+    for candidate in (resolved, *resolved.parents):
+        if candidate.name == '.tur' or (candidate / '.locks' / MIGRATION_LOCK_FILENAME).exists():
+            return candidate
+    return None
+
+
+def ensure_no_active_migration(store_dir: Path, timeout: float = 0.0) -> None:
+    """Fail fast with LockTimeoutError if an EP-0125 migration holds migration.lock on *store_dir*.
+
+    Uses a fast `.exists()` check when no migration lock file is present so normal
+    runtime operations incur zero lock contention overhead.
+    """
+    lock_path = store_dir / '.locks' / MIGRATION_LOCK_FILENAME
+    if not lock_path.exists():
+        return
+    lock = FileLock(str(lock_path))
+    try:
+        lock.acquire(timeout=timeout)
+    except Timeout as exc:
+        raise LockTimeoutError(lock_path, timeout) from exc
+    else:
+        lock.release()
 
 
 def compute_jittered_poll_interval(

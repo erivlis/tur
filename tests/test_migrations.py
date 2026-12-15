@@ -904,3 +904,174 @@ def test_admin_cli_rollback_disambiguation_and_headless_guard(tmp_path: Path, mo
     assert res_bad_scope.exit_code == 1
     assert 'Cannot specify both --global and --local' in res_bad_scope.output
 
+
+# -----------------------------------------------------------------------------
+# REV-0014 Wave 3 Regression Tests (P0-12, F-17, F-18)
+# -----------------------------------------------------------------------------
+
+
+def test_rollback_rejects_empty_and_non_tur_tarballs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """P0-12: rollback() refuses empty or non-Tur tarballs without wiping active storage."""
+    store_dir, _pid = _build_synthetic_v1_store(tmp_path, monkeypatch, num_memories=2, num_concepts=1)
+    runner = MigrationRunner(store_dir)
+    backups_dir = store_dir / 'backups'
+    backups_dir.mkdir(parents=True, exist_ok=True)
+
+    # 1. Empty tarball
+    empty_snap = backups_dir / 'snapshot-v1-20261215_000001_00000001.tar'
+    with tarfile.open(empty_snap, mode='w'):
+        pass
+    with pytest.raises(MigrationValidationError, match='is empty'):
+        runner.rollback(snapshot_ref=empty_snap.name)
+    assert (store_dir / 'personas.yaml').exists()
+
+    # 2. Non-Tur tarball containing only an unrelated file
+    junk_src = tmp_path / 'readme.txt'
+    junk_src.write_text('not a tur store', encoding='utf-8')
+    junk_snap = backups_dir / 'snapshot-v1-20261215_000002_00000002.tar'
+    with tarfile.open(junk_snap, mode='w') as tar:
+        tar.add(junk_src, arcname='readme.txt')
+    with pytest.raises(MigrationValidationError, match='recognizable Tur storage bank'):
+        runner.rollback(snapshot_ref=junk_snap.name)
+    assert (store_dir / 'personas.yaml').exists()
+
+
+def test_clean_protects_swap_prev_recovery_by_default(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """P0-12: tur-adm clean preserves .swap-prev-* recovery dirs unless --include-swap-recovery is passed."""
+    ws = tmp_path / 'ws'
+    local_tur = ws / '.tur'
+    local_tur.mkdir(parents=True)
+    monkeypatch.chdir(ws)
+    monkeypatch.setenv('TUR_PROJECT_DIR', str(ws))
+    monkeypatch.setenv('TUR_HOME', str(tmp_path / 'global_tur'))
+    _mock_tty(monkeypatch, is_tty=True)
+
+    staging_dir = local_tur / '.staging-leftover1'
+    staging_dir.mkdir()
+    (staging_dir / 'tmp.txt').write_text('staging', encoding='utf-8')
+
+    swap_prev_dir = local_tur / '.swap-prev-crash99'
+    swap_prev_dir.mkdir()
+    (swap_prev_dir / 'personas.yaml').write_text('precious recovery data', encoding='utf-8')
+
+    runner_cli = CliRunner()
+    res_default = runner_cli.invoke(admin_app, ['clean', '--local', '--yes'])
+    assert res_default.exit_code == 0, res_default.output
+    assert 'RECOVERY WARNING' in res_default.output
+    assert not staging_dir.exists()
+    assert swap_prev_dir.exists()
+
+    res_explicit = runner_cli.invoke(admin_app, ['clean', '--local', '--include-swap-recovery', '--yes'])
+    assert res_explicit.exit_code == 0, res_explicit.output
+    assert not swap_prev_dir.exists()
+
+
+def test_active_migration_lock_blocks_runtime_writes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """P0-12: Holding migration.lock causes runtime save/session/introspect/clean to fail fast."""
+    from filelock import FileLock, Timeout
+
+    from tur import locking
+    from tur.locking import LockTimeoutError
+    from tur.memory.introspection import run_introspection
+
+    ws = tmp_path / 'ws'
+    local_tur = ws / '.tur'
+    local_tur.mkdir(parents=True)
+    pid = str(uuid4())
+    persona_dir = local_tur / 'personas' / pid
+    (persona_dir / 'memories').mkdir(parents=True)
+    monkeypatch.chdir(ws)
+    monkeypatch.setenv('TUR_PROJECT_DIR', str(ws))
+    monkeypatch.setenv('TUR_HOME', str(local_tur))
+
+    lock_path = local_tur / '.locks' / 'migration.lock'
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path.write_text('held', encoding='utf-8')
+
+    orig_acquire = FileLock.acquire
+
+    def always_timeout(self, timeout=-1, **kwargs):
+        if Path(self.lock_file).resolve() == lock_path.resolve():
+            raise Timeout(self.lock_file)
+        return orig_acquire(self, timeout=timeout, **kwargs)
+
+    monkeypatch.setattr(FileLock, 'acquire', always_timeout)
+
+    mm = MemoryManager(base_dir=persona_dir, local_base_dir=persona_dir)
+    with pytest.raises(LockTimeoutError):
+        mm.save(Memory(type=MemoryType.FACT, scope=MemoryScope.INCARNATION, content='Blocked during migration'))
+
+    with pytest.raises(LockTimeoutError):
+        session.get_db_connection('sess-blocked')
+
+    with pytest.raises(LockTimeoutError):
+        run_introspection(persona_dir, test_mode=True)
+
+    with pytest.raises(LockTimeoutError):
+        locking.ensure_no_active_migration(local_tur)
+
+
+def test_corrupt_metadata_yaml_raises_not_silent_v1(tmp_path: Path):
+    """F-18: Corrupt personas.yaml/state.yaml raises StorageMigrationRequired instead of returning v1."""
+    store_dir = tmp_path / '.tur'
+    store_dir.mkdir()
+    (store_dir / 'personas.yaml').write_text('personas: [unclosed', encoding='utf-8')
+
+    with pytest.raises(StorageMigrationRequired, match='Corrupt or unreadable metadata'):
+        detect_storage_schema_version(store_dir)
+
+
+def test_strict_int_rejects_bool_schema_version():
+    """F-18: StrictInt rejects boolean coercion (True -> 1) on schema_version and storage_schema_version."""
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError):
+        Memory(type=MemoryType.FACT, content='bool schema', schema_version=True)  # type: ignore[arg-type]
+
+    with pytest.raises(ValidationError):
+        SystemState(storage_schema_version=True)  # type: ignore[arg-type]
+
+    with pytest.raises(ValidationError):
+        PersonaIndex(storage_schema_version=False)  # type: ignore[arg-type]
+
+
+def test_stage4_fingerprint_detects_embedding_and_ancillary_loss(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """F-17: Stage 4 semantic fingerprint detects dropped embeddings, EP-0138 fields, user.yaml, or SQLite rows."""
+    import sqlite3
+
+    from tur.migrations.runner import _collect_semantic_fingerprint, _compare_semantic_fingerprints
+
+    store_dir, pid = _build_synthetic_v1_store(tmp_path, monkeypatch, num_memories=2, num_concepts=1)
+    persona_dir = store_dir / 'personas' / pid
+    mm = MemoryManager(base_dir=persona_dir, local_base_dir=persona_dir)
+    emb_mem = Memory(
+        type=MemoryType.FACT,
+        scope=MemoryScope.UNIVERSAL,
+        content='Memory with embedding',
+        embedding_model='bge-small',
+        embedding_vector=[0.1, 0.2, 0.3],
+        elevation_level=2,
+    )
+    mm.save(emb_mem)
+    (store_dir / 'user.yaml').write_text('name: Architect\n', encoding='utf-8')
+    sess_db = store_dir / 'sessions' / 'sess-fp' / 'session.db'
+    sess_db.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(sess_db)
+    conn.execute('CREATE TABLE notes (id TEXT PRIMARY KEY, body TEXT)')
+    conn.execute("INSERT INTO notes VALUES ('1', 'important')")
+    conn.commit()
+    conn.close()
+
+    before = _collect_semantic_fingerprint(store_dir)
+    assert _compare_semantic_fingerprints(before, _collect_semantic_fingerprint(store_dir)) == []
+
+    # Mutate SQLite DB -> fingerprint must detect ancillary loss
+    conn = sqlite3.connect(sess_db)
+    conn.execute('DELETE FROM notes')
+    conn.commit()
+    conn.close()
+    after = _collect_semantic_fingerprint(store_dir)
+    diffs = _compare_semantic_fingerprints(before, after)
+    assert any('Ancillary state' in d for d in diffs)
+
+

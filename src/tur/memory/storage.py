@@ -102,21 +102,10 @@ class MemoryManager:
             case _:
                 raise ValueError(f'Unsupported MemoryScope: {scope}')
 
-    def save(self, memory: Memory) -> Path:
-        """
-        Saves a Memory to an immutable file in the federated storage using atomic POSIX writes.
-        Routes to ~/.tur (Universal) or ./.tur (Incarnational) based on scope.
-        Returns the path to the saved file as an OKF Markdown file.
-        """
-        target_dir, _ = self._get_target_dirs(memory.scope)
-
-        # Filename: timestamp_type_id.md
-        filename = f'{memory.timestamp.strftime("%Y%m%d_%H%M%S")}_{memory.type.value}_{memory.id}.md'
-        file_path = target_dir / filename
-
+    @staticmethod
+    def _build_okf_frontmatter(memory: Memory) -> dict[str, Any]:
+        """Serialize Memory metadata fields into an OKF YAML frontmatter dictionary."""
         desc = f'{memory.type.value.capitalize()}: {memory.content.splitlines()[0][:100]}' if memory.content else ''
-
-        # Format as OKF Markdown with YAML frontmatter
         frontmatter: dict[str, Any] = {
             'schema_version': memory.schema_version,
             'type': 'L1 Memory',
@@ -133,15 +122,23 @@ class MemoryManager:
         if memory.source_session:
             frontmatter['source_session'] = memory.source_session
 
-        # Core Memory fields
-        if memory.core_type:
-            frontmatter['core_type'] = memory.core_type
-        if memory.derived_principle:
-            frontmatter['derived_principle'] = memory.derived_principle
-        if memory.ethical_covenant:
-            frontmatter['ethical_covenant'] = memory.ethical_covenant
-        if memory.status:
-            frontmatter['status'] = memory.status
+        # Core Memory & Epistemic Elevation fields (EP-0138)
+        for field_name in ('core_type', 'derived_principle', 'ethical_covenant', 'status'):
+            val = getattr(memory, field_name)
+            if val:
+                frontmatter[field_name] = val
+        if memory.elevation_level:
+            frontmatter['elevation_level'] = memory.elevation_level
+        if not math.isclose(memory.falsification_resistance_score, 0.0, abs_tol=1e-9):
+            frontmatter['falsification_resistance_score'] = memory.falsification_resistance_score
+        if memory.corroboration_count:
+            frontmatter['corroboration_count'] = memory.corroboration_count
+        if memory.refutation_count:
+            frontmatter['refutation_count'] = memory.refutation_count
+        if not math.isclose(memory.degree_centrality, 0.0, abs_tol=1e-9):
+            frontmatter['degree_centrality'] = memory.degree_centrality
+        if memory.staged_principle is not None:
+            frontmatter['staged_principle'] = memory.staged_principle
 
         # Provenance & Epistemic Decay fields
         if not math.isclose(memory.confidence, 1.0, abs_tol=1e-5):
@@ -186,7 +183,26 @@ class MemoryManager:
             frontmatter['embedding_model'] = memory.embedding_model
         if memory.embedding_vector:
             frontmatter['embedding_vector'] = memory.embedding_vector
+        return frontmatter
 
+    def save(self, memory: Memory) -> Path:
+        """
+        Saves a Memory to an immutable file in the federated storage using atomic POSIX writes.
+        Routes to ~/.tur (Universal) or ./.tur (Incarnational) based on scope.
+        Returns the path to the saved file as an OKF Markdown file.
+        """
+        from tur.locking import ensure_no_active_migration, resolve_store_root
+
+        target_dir, _ = self._get_target_dirs(memory.scope)
+        store_root = resolve_store_root(target_dir)
+        if store_root is not None:
+            ensure_no_active_migration(store_root)
+
+        # Filename: timestamp_type_id.md
+        filename = f'{memory.timestamp.strftime("%Y%m%d_%H%M%S")}_{memory.type.value}_{memory.id}.md'
+        file_path = target_dir / filename
+
+        frontmatter = self._build_okf_frontmatter(memory)
         yaml_part = yaml.dump(frontmatter, sort_keys=False, default_flow_style=False)
         okf_content = f'---\n{yaml_part}---\n\n{memory.content}\n'
 
@@ -609,6 +625,14 @@ class MemoryManager:
                     derived_principle=data.get('derived_principle'),
                     ethical_covenant=data.get('ethical_covenant'),
                     status=data.get('status', 'active'),
+                    elevation_level=int(data.get('elevation_level', 0) or 0),
+                    falsification_resistance_score=float(data.get('falsification_resistance_score', 0.0) or 0.0),
+                    corroboration_count=int(data.get('corroboration_count', 0) or 0),
+                    refutation_count=int(data.get('refutation_count', 0) or 0),
+                    degree_centrality=float(data.get('degree_centrality', 0.0) or 0.0),
+                    staged_principle=(
+                        data.get('staged_principle') if isinstance(data.get('staged_principle'), dict) else None
+                    ),
                     confidence=confidence_val,
                     provenance=prov_obj,
                     decay=decay_obj,
@@ -729,6 +753,14 @@ class MemoryManager:
                     derived_principle=data.get('derived_principle'),
                     ethical_covenant=data.get('ethical_covenant'),
                     status=data.get('status', 'active'),
+                    elevation_level=int(data.get('elevation_level', 0) or 0),
+                    falsification_resistance_score=float(data.get('falsification_resistance_score', 0.0) or 0.0),
+                    corroboration_count=int(data.get('corroboration_count', 0) or 0),
+                    refutation_count=int(data.get('refutation_count', 0) or 0),
+                    degree_centrality=float(data.get('degree_centrality', 0.0) or 0.0),
+                    staged_principle=(
+                        data.get('staged_principle') if isinstance(data.get('staged_principle'), dict) else None
+                    ),
                     confidence=confidence_val,
                     provenance=prov_obj,
                     decay=decay_obj,

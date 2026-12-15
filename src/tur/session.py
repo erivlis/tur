@@ -17,7 +17,13 @@ from uuid import UUID
 import yaml
 
 from tur._helpers import yaml_safe_load
-from tur.locking import FAST_LOCK_TIMEOUT_SECONDS, HEAVY_LOCK_TIMEOUT_SECONDS, state_lock
+from tur.locking import (
+    FAST_LOCK_TIMEOUT_SECONDS,
+    HEAVY_LOCK_TIMEOUT_SECONDS,
+    ensure_no_active_migration,
+    resolve_store_root,
+    state_lock,
+)
 from tur.memory import MemoryManager
 from tur.models import (
     MemoryLink,
@@ -552,6 +558,9 @@ def get_session_db(session_id: str) -> Path:
 
 def get_db_connection(session_id: str) -> sqlite3.Connection:
     db_path = get_session_db(session_id)
+    store_root = resolve_store_root(db_path)
+    if store_root is not None:
+        ensure_no_active_migration(store_root)
     conn = sqlite3.connect(str(db_path), timeout=5.0)
     conn.row_factory = sqlite3.Row
     conn.execute('PRAGMA journal_mode=WAL;')

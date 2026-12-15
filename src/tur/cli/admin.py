@@ -121,31 +121,10 @@ def is_within_directory(directory: Path, target: Path) -> bool:
 
 
 def safe_extract(tar: tarfile.TarFile, path: Path) -> None:
-    """
-    Safely extract tar archive members preventing Arbitrary File Write (Tar Slip / CWE-22).
-    Validates against symlinks, hardlinks, path traversal, and uses PEP 706 data filters.
-    """
-    resolved_path = path.resolve()
-    safe_members = []
-    for member in tar.getmembers():
-        if member.issym() or member.islnk():
-            raise PermissionError(
-                f"Archive contains a symlink or hardlink which is not allowed for security reasons: '{member.name}'"
-            )
-        try:
-            member_path = (resolved_path / member.name).resolve()
-        except Exception as e:
-            raise PermissionError(f"Path traversal detected or invalid path: '{member.name}'") from e
+    """Safely extract tar archive members via the canonical EP-0125 Tar Slip guard."""
+    from tur.migrations.runner import safe_extract_tar
 
-        if not is_within_directory(resolved_path, member_path):
-            raise PermissionError(f"Archive contains a path traversal entry and cannot be trusted: '{member.name}'")
-
-        safe_members.append(member)
-
-    if hasattr(tarfile, 'data_filter'):
-        tar.extractall(path=resolved_path, members=safe_members, filter='data')
-    else:
-        tar.extractall(path=resolved_path, members=safe_members)
+    safe_extract_tar(tar, path)
 
 
 # -----------------------------------------------------------------------------
@@ -828,11 +807,16 @@ def persona_pending_principles(
         table.add_column('Justification', style='white')
 
         for m in pending:
+            staged_meta = m.staged_principle if isinstance(m.staged_principle, dict) else {}
+            display_name = str(staged_meta.get('name') or m.derived_principle or '(unnamed)')
+            display_weight = float(staged_meta.get('weight', 1.0))
+            constraints = staged_meta.get('constraints') if isinstance(staged_meta.get('constraints'), list) else []
+            display_justification = str(constraints[-1] if constraints else (m.ethical_covenant or '-'))
             table.add_row(
                 str(m.id),
-                m.derived_principle or '(unnamed)',
-                f'{getattr(m, "falsification_resistance_score", 0.0):.1f}',
-                (m.ethical_covenant or '-')[:60],
+                display_name,
+                f'{display_weight:.1f}',
+                display_justification[:60],
             )
 
         console.print(table)
@@ -859,6 +843,8 @@ def persona_approve_principle(
 
     Requires sovereign human approval (Golem Protocol boundary).
     """
+    from tur.models import Memory, MemoryLink, MemoryScope, Principle
+
     try:
         active_id = persona.get_active_persona_id(identifier)
         persona_dir = persona.get_persona_path(active_id)
@@ -877,95 +863,80 @@ def persona_approve_principle(
         )
 
         if not matching_mem:
-            console.print(
-                f"[red]Error: No staged principle found matching ID '{memory_id}'[/red]"
-            )
+            console.print(f"[red]Error: No staged principle found matching ID '{memory_id}'[/red]")
             raise typer.Exit(code=1)  # noqa: TRY301
 
-        # Read the current CONSTITUTION.md
         constitution_md = persona_dir / 'CONSTITUTION.md'
         persona_yaml = persona_dir / 'persona.yaml'
-
-        if constitution_md.exists():
-            constitution_text = constitution_md.read_text(encoding='utf-8')
-            pdata = persona.parse_constitution_markdown(constitution_text)
-            format_type = 'markdown'
-        elif persona_yaml.exists():
-            with open(persona_yaml, encoding='utf-8') as f:
-                pdata = yaml_safe_load(f) or {}
-            format_type = 'yaml'
-        else:
-            console.print(
-                f"[red]Error: No CONSTITUTION.md or persona.yaml found for '{active_id}'[/red]"
-            )
+        if not constitution_md.exists() and not persona_yaml.exists():
+            console.print(f"[red]Error: No CONSTITUTION.md or persona.yaml found for '{active_id}'[/red]")
             raise typer.Exit(code=1)  # noqa: TRY301
 
-        # Add the new principle
-        new_principle = {
-            'name': matching_mem.derived_principle or matching_mem.content[:80],
-            'avatar': 'epistemic_elevation',
-            'role': 'guardian',
-            'constraints': [matching_mem.ethical_covenant or ''],
-            'weight': 1.0,
-        }
+        persona_obj = persona.load_persona(persona_dir)
 
-        existing_principles = pdata.get('principles', [])
-        if not isinstance(existing_principles, list):
-            existing_principles = []
-
-        # Check for duplicate
-        existing_names = [p.get('name', '') for p in existing_principles if isinstance(p, dict)]
-        if new_principle['name'] in existing_names:
-            console.print(
-                f"[yellow]Principle '{new_principle['name']}' already exists in the constitution.[/yellow]"
+        # Reconstruct full staged Principle metadata (falling back to legacy fields if absent)
+        staged_meta = matching_mem.staged_principle if isinstance(matching_mem.staged_principle, dict) else None
+        if staged_meta:
+            new_principle = Principle(**staged_meta)
+        else:
+            fallback_constraints = [c for c in (matching_mem.ethical_covenant,) if c]
+            new_principle = Principle(
+                name=matching_mem.derived_principle or matching_mem.content[:80],
+                avatar='epistemic_elevation',
+                role='epistemic_elevation',
+                constraints=fallback_constraints,
+                weight=1.0,
             )
+
+        if any(p.name == new_principle.name for p in persona_obj.principles):
+            console.print(f"[yellow]Principle '{new_principle.name}' already exists in the constitution.[/yellow]")
             raise typer.Exit(code=0)  # noqa: TRY301
 
-        existing_principles.append(new_principle)
-        pdata['principles'] = existing_principles
+        persona_obj.principles.append(new_principle)
 
-        # Write back
-        if format_type == 'markdown':
-            # Reconstruct the markdown with the new principle
-            # Simple approach: append principles as a section
-            lines = constitution_text.split('\n')
-            new_lines = []
-            for line in lines:
-                new_lines.append(line)
-
-            # Simple approach: append principles as a section
-            new_lines.append('')
-            new_lines.append('## Principles')
-            for p in existing_principles:
-                new_lines.append(f'- {p.get("name", "")}')
-                if p.get('avatar'):
-                    new_lines.append(f'  - avatar: {p["avatar"]}')
-                if p.get('role'):
-                    new_lines.append(f'  - role: {p["role"]}')
-                if p.get('constraints'):
-                    for c in p['constraints']:
-                        new_lines.append(f'  - constraint: {c}')
-                if p.get('weight'):
-                    new_lines.append(f'  - weight: {p["weight"]}')
-
-            constitution_md.write_text('\n'.join(new_lines), encoding='utf-8')
+        # Persist cleanly to YAML frontmatter in CONSTITUTION.md or persona.yaml
+        if constitution_md.exists():
+            persona.save_constitution(persona_dir, persona_obj)
         else:
+            with open(persona_yaml, encoding='utf-8') as f:
+                pdata = yaml_safe_load(f) or {}
+            pdata['principles'] = [p.model_dump() for p in persona_obj.principles]
             with open(persona_yaml, 'w', encoding='utf-8') as f:
                 yaml.dump(pdata, f, sort_keys=False, default_flow_style=False)
 
-        # Mark the memory as active
-        matching_mem.status = 'active'
-        memory_manager.save(matching_mem)
-
-        console.print(
-            f"[green]Principle '{new_principle['name']}' ratified into the persona constitution.[/green]"
+        # Preserve Merkle integrity: archive the pending proposal and save a new ratified record
+        ratified_mem = Memory(
+            id='',
+            type=MemoryType.CORE,
+            scope=MemoryScope.UNIVERSAL,
+            tags=list(dict.fromkeys([*matching_mem.tags, 'ratified_principle'])),
+            content=matching_mem.content,
+            links=[*matching_mem.links, MemoryLink(uri=f'tur://memory/{matching_mem.id}', relation='ratified_from')],
+            source_session=matching_mem.source_session,
+            core_type=matching_mem.core_type or 'epistemic_elevation',
+            derived_principle=matching_mem.derived_principle or new_principle.name,
+            ethical_covenant=matching_mem.ethical_covenant,
+            status='active',
+            elevation_level=4,
+            falsification_resistance_score=matching_mem.falsification_resistance_score,
+            corroboration_count=matching_mem.corroboration_count,
+            refutation_count=matching_mem.refutation_count,
+            degree_centrality=matching_mem.degree_centrality,
+            staged_principle=new_principle.model_dump(),
+            confidence=matching_mem.confidence,
+            provenance=matching_mem.provenance,
         )
+        memory_manager.save(ratified_mem)
+        memory_manager.archive(matching_mem.id)
+
+        console.print(f"[green]Principle '{new_principle.name}' ratified into the persona constitution.[/green]")
         console.print(f'  Persona: {active_id}')
         console.print(f'  Source memory: {matching_mem.id[:8]}')
+        console.print(f'  Weight: {new_principle.weight}')
         console.print()
-        console.print(
-            'Constraint Dimensionality (Cp) will be recalculated on the next [bold]tur wake[/bold].'
-        )
+        console.print('Constraint Dimensionality (Cp) will be recalculated on the next [bold]tur wake[/bold].')
+    except typer.Exit:
+        raise
     except Exception as e:
         handle_cli_error(e, 'Error approving principle')
 
@@ -1538,10 +1509,13 @@ def _resolve_target_stores(scope: str, global_only: bool, local_only: bool) -> l
 
 def _collect_hygiene_items(
     stores: list[tuple[str, Path]],
-) -> tuple[list[tuple[str, Path]], list[tuple[str, Path]], list[Path]]:
+    *,
+    include_swap_recovery: bool = False,
+) -> tuple[list[tuple[str, Path]], list[tuple[str, Path]], list[Path], list[tuple[str, Path]]]:
     orphaned_dirs: list[tuple[str, Path]] = []
     dangling_files: list[tuple[str, Path]] = []
     retained_personas: list[Path] = []
+    protected_swap_dirs: list[tuple[str, Path]] = []
 
     for store_label, base_dir in stores:
         if not base_dir.exists():
@@ -1570,13 +1544,19 @@ def _collect_hygiene_items(
             if tmp_file.is_file():
                 dangling_files.append((store_label, tmp_file))
 
-        from tur.migrations.runner import TRANSIENT_PREFIXES
+        from tur.migrations.runner import RECOVERY_SWAP_PREFIX, SAFE_CLEANUP_PREFIXES
 
         for entry in base_dir.iterdir():
-            if entry.is_dir() and entry.name.startswith(TRANSIENT_PREFIXES):
+            if not entry.is_dir():
+                continue
+            if entry.name.startswith(SAFE_CLEANUP_PREFIXES) or (
+                entry.name.startswith(RECOVERY_SWAP_PREFIX) and include_swap_recovery
+            ):
                 orphaned_dirs.append((store_label, entry))
+            elif entry.name.startswith(RECOVERY_SWAP_PREFIX):
+                protected_swap_dirs.append((store_label, entry))
 
-    return orphaned_dirs, dangling_files, retained_personas
+    return orphaned_dirs, dangling_files, retained_personas, protected_swap_dirs
 
 
 def _execute_hygiene_removals(orphaned_dirs: list[tuple[str, Path]], dangling_files: list[tuple[str, Path]]) -> None:
@@ -1623,20 +1603,40 @@ def clean(
         int | None,
         typer.Option('--keep-snapshots', min=0, help='Prune old migration snapshots keeping the newest N per store.'),
     ] = None,
+    include_swap_recovery: Annotated[
+        bool,
+        typer.Option(
+            '--include-swap-recovery',
+            help='Also delete .swap-prev-* migration recovery directories (dangerous if a Stage 5 swap crashed).',
+        ),
+    ] = False,
     yes: Annotated[bool, typer.Option('-y', '--yes', help='Bypass confirmation prompt.')] = False,
 ) -> None:
     """
     Storage bank hygiene: prune unindexed/orphaned persona directories, dangling staging/temp files,
-    and optionally old migration snapshots.
+    and optionally old migration snapshots. Protects .swap-prev-* recovery directories by default.
     """
+    from tur.locking import ensure_no_active_migration
     from tur.migrations.runner import prune_snapshots
 
     try:
         stores = _resolve_target_stores(scope, global_only, local_only)
-    except ValueError as e:
-        handle_cli_error(e, 'Invalid cleanup scope')
+        for _s_lbl, store_dir in stores:
+            ensure_no_active_migration(store_dir)
+    except Exception as e:
+        handle_cli_error(e, 'Cannot run storage hygiene cleanup')
         return
-    orphaned_dirs, dangling_files, retained_personas = _collect_hygiene_items(stores)
+    orphaned_dirs, dangling_files, retained_personas, protected_swap_dirs = _collect_hygiene_items(
+        stores,
+        include_swap_recovery=include_swap_recovery,
+    )
+    if protected_swap_dirs:
+        console.print(
+            '[bold red]RECOVERY WARNING:[/bold red] Preserving Stage 5 migration recovery directory(ies) '
+            '(.swap-prev-*). Verify active storage or restore from snapshot before passing --include-swap-recovery:'
+        )
+        for s_lbl, p in protected_swap_dirs:
+            console.print(f'  [yellow][{s_lbl}][/yellow] {p}')
     stale_snapshots: list[tuple[str, Path]] = []
     if keep_snapshots is not None:
         for s_lbl, store_dir in stores:

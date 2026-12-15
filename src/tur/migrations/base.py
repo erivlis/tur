@@ -161,16 +161,45 @@ class MigrationRegistry:
 default_registry = MigrationRegistry()
 
 
-def _parse_version_from_yaml(file_path: Path, store_dir: Path) -> int | None:
+def _parse_version_from_yaml(
+    file_path: Path,
+    store_dir: Path,
+    *,
+    strict: bool = True,
+) -> int | None:
     """Read storage_schema_version from a YAML metadata file without modifying disk."""
     if not file_path.exists() or not file_path.is_file():
         return None
     try:
         with open(file_path, encoding='utf-8') as f:
             data = yaml_safe_load(f)
-    except Exception:
+    except Exception as exc:
+        if not strict:
+            return None
+        raise StorageMigrationRequiredError(
+            store_dir,
+            0,
+            CURRENT_STORAGE_SCHEMA_VERSION,
+            reason=(
+                f"Corrupt or unreadable metadata in '{file_path}': {exc}. "
+                'Inspect the YAML file or restore a verified snapshot via `tur-adm rollback`.'
+            ),
+        ) from exc
+    if data is None:
         return None
-    if not isinstance(data, dict) or 'storage_schema_version' not in data:
+    if not isinstance(data, dict):
+        if not strict:
+            return None
+        raise StorageMigrationRequiredError(
+            store_dir,
+            0,
+            CURRENT_STORAGE_SCHEMA_VERSION,
+            reason=(
+                f"Invalid metadata root in '{file_path}': expected mapping, got {type(data).__name__}. "
+                'Inspect the YAML file or restore a verified snapshot via `tur-adm rollback`.'
+            ),
+        )
+    if 'storage_schema_version' not in data:
         return None
     raw = data['storage_schema_version']
     if isinstance(raw, bool) or not isinstance(raw, int) or raw < 1:
@@ -186,15 +215,15 @@ def _parse_version_from_yaml(file_path: Path, store_dir: Path) -> int | None:
     return raw
 
 
-def detect_storage_schema_version(store_dir: Path) -> int:
+def detect_storage_schema_version(store_dir: Path, *, strict: bool = True) -> int:
     """Inspect *store_dir* (read-only) and return its effective storage schema version.
 
     Checks ``personas.yaml`` and ``state.yaml``. When neither file explicitly defines
     ``storage_schema_version``, returns ``1`` for backwards compatibility with pre-EP-0125 stores.
     """
     resolved = store_dir.resolve()
-    personas_ver = _parse_version_from_yaml(resolved / PERSONAS_FILENAME, resolved)
-    state_ver = _parse_version_from_yaml(resolved / STATE_FILENAME, resolved)
+    personas_ver = _parse_version_from_yaml(resolved / PERSONAS_FILENAME, resolved, strict=True)
+    state_ver = _parse_version_from_yaml(resolved / STATE_FILENAME, resolved, strict=strict)
 
     if personas_ver is not None and state_ver is not None and personas_ver != state_ver:
         raise StorageMigrationRequiredError(
@@ -228,7 +257,7 @@ def ensure_storage_compatible(
     """
     if not store_dir.exists():
         return CURRENT_STORAGE_SCHEMA_VERSION
-    version = detect_storage_schema_version(store_dir)
+    version = detect_storage_schema_version(store_dir, strict=False)
     if version < min_version or version > max_version:
         raise StorageMigrationRequiredError(store_dir, version, max_version)
     return version

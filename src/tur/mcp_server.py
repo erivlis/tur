@@ -596,6 +596,7 @@ def evolve(
     principle_avatar: str | None = None,
     principle_weight: float = 1.0,
     principle_justification: str | None = None,
+    force: bool = False,
 ) -> str:
     """
     Refine a lived experience (an existing memory/note) into a permanent Core Memory
@@ -612,25 +613,25 @@ def evolve(
         principle_avatar(str): The philosophical persona/avatar. Optional for type=principle.
         principle_weight(float): The importance weight (0.0 to 2.0). Optional for type=principle.
         principle_justification(str): Justification for principle elevation. Required for type=principle.
+        force(bool): Bypass the Phi >= 50.0 sustainability threshold when staging a principle.
     """
-    from tur.evolution import evaluate_elevation, promote_memory, stage_principle
+    from tur.evolution import (
+        PHI_CORE_TO_PRINCIPLE,
+        build_staged_principle_memory,
+        evaluate_elevation,
+        stage_principle,
+    )
 
     active_id = get_active_persona_id()
     persona_dir = get_persona_path(active_id)
     manager = MemoryManager(base_dir=persona_dir)
 
     all_mems = manager.load_all()
-    matching_mem = None
-    for m in all_mems:
-        if m.id.startswith(memory_id):
-            matching_mem = m
-            break
-
+    matching_mem = next((m for m in all_mems if m.id.startswith(memory_id)), None)
     if not matching_mem:
         return f"Error: No L1 memory found matching ID '{memory_id}'"
 
-    # Evaluate epistemic elevation via Phi score
-    eval_result = evaluate_elevation(matching_mem)
+    eval_result = evaluate_elevation(matching_mem, persona_dir=persona_dir, all_memories=all_mems)
 
     if elevation_type == 'core':
         from tur.models import MemoryLink
@@ -648,8 +649,11 @@ def evolve(
             derived_principle=derived_principle,
             ethical_covenant=ethical_covenant,
             status='pending_approval',
-            elevation_level=matching_mem.elevation_level or 0,
+            elevation_level=max(3, eval_result.current_level),
             falsification_resistance_score=eval_result.phi_score,
+            corroboration_count=eval_result.corroboration_count,
+            refutation_count=eval_result.refutation_count,
+            degree_centrality=eval_result.degree_centrality,
         )
         saved_path = manager.save(core_mem)
         return (
@@ -664,33 +668,35 @@ def evolve(
         if not principle_justification:
             return 'Error: principle_justification is required when elevation_type=principle.'
 
-        if eval_result.phi_score < 50.0:
+        if eval_result.phi_score < PHI_CORE_TO_PRINCIPLE and not force:
             return (
-                f'Warning: Phi score {eval_result.phi_score:.2f} is below the Principle threshold of 50.0. '
-                f'Elevation may not be sustainable. Proceed anyway?'
+                f'Warning: Phi score {eval_result.phi_score:.2f} is below the Principle threshold of '
+                f'{PHI_CORE_TO_PRINCIPLE:.1f}. Pass force=True to stage this principle anyway.'
             )
 
-        # Stage the Principle
         staged_principle = stage_principle(
             memory_id=matching_mem.id,
             name=principle_name,
             avatar=principle_avatar,
             weight=principle_weight,
             justification=principle_justification,
-            derived_principle=derived_principle,
+            derived_principle=derived_principle or None,
         )
 
-        # Promote the source memory to Principle tier
-        promoted_mem = promote_memory(matching_mem, 4)
-        promoted_mem.status = 'pending_approval'
-        promoted_mem.derived_principle = derived_principle
-        saved_path = manager.save(promoted_mem)
+        staged_mem = build_staged_principle_memory(
+            matching_mem,
+            staged_principle,
+            eval_result,
+            derived_principle=derived_principle or None,
+            ethical_covenant=ethical_covenant or principle_justification,
+        )
+        saved_path = manager.save(staged_mem)
 
         return (
-            f"Principle staged for sovereign ratification: {promoted_mem.id}. "
+            f'Principle staged for sovereign ratification: {staged_mem.id}. '
             f'File: {saved_path.name}. '
             f'Name: {staged_principle.name}, Weight: {staged_principle.weight}. '
-            f'To ratify, run: tur-adm persona approve-principle {matching_mem.id[:8]}'
+            f'To ratify, run: tur-adm persona approve-principle {staged_mem.id[:8]}'
         )
 
     else:
