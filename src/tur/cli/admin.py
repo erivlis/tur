@@ -2335,11 +2335,6 @@ def backups_prune(
         handle_cli_error(e, 'Error pruning snapshots')
 
 
-# -----------------------------------------------------------------------------
-# EP-0123: Reactive Signal Delivery (CLI)
-# -----------------------------------------------------------------------------
-
-
 def main():
     app()
 

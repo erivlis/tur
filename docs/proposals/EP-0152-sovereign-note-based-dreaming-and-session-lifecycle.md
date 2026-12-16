@@ -346,6 +346,16 @@ tur-adm session prune --keep 10 --delete --yes
 
 ---
 
+## Reference Implementation
+
+- **Data Models:** `src/tur/models.py` (`Note.is_seed`, `SessionConsolidationInfo`, `SessionNotes`, `SessionEntry`, `SessionAlreadyConsolidatedError`)
+- **Note Dreaming Engine:** `src/tur/memory/dreaming.py` (`build_note_dreaming_prompt()`, `perform_sleep_dreaming()`) and `src/tur/contracts/executor.py`
+- **Session Lifecycle & Archival:** `src/tur/session.py` (`ensure_session_not_consolidated()`, `mark_session_consolidated()`, `rotate_session_archive()`, `prune_sessions_logic()`)
+- **CLI & MCP Surfaces:** `src/tur/cli/agent.py` (`tur sleep`), `src/tur/mcp_server.py` (`sleep()`), `src/tur/cli/admin.py` (`tur-adm session prune`)
+- **Test Suites:** `tests/test_session.py`, `tests/test_dreaming.py`, `tests/test_mcp_server.py`
+
+---
+
 ## Change Log
 
 * **2026-12-01:** Implemented EP-0152 across `models.py`, `session.py`, `contracts/executor.py`, `memory/dreaming.py`,

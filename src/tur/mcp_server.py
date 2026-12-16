@@ -733,7 +733,7 @@ async def introspect(
             with contextlib.suppress(Exception):
                 await ctx.report_progress(progress=curr, total=tot)
             with contextlib.suppress(Exception):
-                await ctx.info(f'[{curr}/{tot}] {msg}')
+                await ctx.info(f'[{curr}/{tot}] {msg}')  # ty: ignore[deprecated]
 
         def on_mcp_progress(curr: int, tot: int, msg: str) -> None:
             if ctx is not None:
@@ -865,7 +865,7 @@ async def sleep(
     if ctx is not None:
         with contextlib.suppress(Exception):
             note_preview = f"'{note[:40]}...'" if note.strip() else '(existing session notes)'
-            await ctx.info(f'Appending final session note: {note_preview}')
+            await ctx.info(f'Appending final session note: {note_preview}')  # ty: ignore[deprecated]
             await ctx.report_progress(progress=1, total=3)
 
     if resolved_session_id and note.strip():
@@ -878,7 +878,7 @@ async def sleep(
 
     if ctx is not None:
         with contextlib.suppress(Exception):
-            await ctx.info('Dehydrating session notes & extracting insights (Dreaming)...')
+            await ctx.info('Dehydrating session notes & extracting insights (Dreaming)...')  # ty: ignore[deprecated]
             await ctx.report_progress(progress=2, total=3)
 
     use_notes = log_content is None or not log_content.strip()
@@ -919,7 +919,7 @@ async def sleep(
     if ctx is not None:
         with contextlib.suppress(Exception):
             await ctx.report_progress(progress=3, total=3)
-            await ctx.info(f'Consolidated {count} memories. Persona is now sleeping.')
+            await ctx.info(f'Consolidated {count} memories. Persona is now sleeping.')  # ty: ignore[deprecated]
 
     return f'Dreams consolidated. {count} new memories formed and persona is now sleeping.'
 

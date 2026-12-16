@@ -14,10 +14,10 @@ status: Implemented
 | **Author**   | Ariel v5.4.0, The Architect                                    |
 | **Sponsor**  | The Architect                                                  |
 | **Delegate** | The Council of Giants                                          |
-| **Status**   | Draft                                                          |
+| **Status**   | Implemented                                                    |
 | **Type**     | Standards Track                                                |
 | **Created**  | 2026-08-21                                                     |
-| **Updated**  | 2026-08-21                                                     |
+| **Updated**  | 2026-12-15                                                     |
 
 ## Abstract
 
